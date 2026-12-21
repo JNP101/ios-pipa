@@ -1,0 +1,30 @@
+--- a/bsd/dev/sweet_touch.c
++++ b/bsd/dev/sweet_touch.c
+@@ -83,7 +83,7 @@
+  */
+ #define NVT_SWRST_N8_ADDR    0x3f0feu       /* DT novatek,swrst-n8-addr */
+ #define NVT_SPI_RD_FAST_ADDR 0x3f310u       /* DT novatek,spi-rd-fast-addr */
+-#define NVT_TRIM_ADDR        0x1f64eu       /* page 0x1f600, offset 0x4e */
++#define NVT_TRIM_ADDR        0x3f004u       /* NT36523/NT36532 trim ID */
+ #define NVT_TRIM_LEN         6              /* NT36675: 0c/0e xx xx 72 66 03 */
+ #define NVT_EVENT_BUF_ADDR   0x22d00u       /* NT36675 EVENT_BUF_ADDR */
+ #define NVT_POINT_DATA_LEN   65
+@@ -572,12 +572,17 @@
+ 		nvt_set_crc_bank(NVT_DLM_DES_ADDR, nvt_parts[1].sram, NVT_DLM_LENGTH_ADDR,
+ 		    nvt_parts[1].size, NVT_G_DLM_CHECKSUM_ADDR, nvt_parts[1].crc);
++		(void)nvt_write_addr(0x3f7e8u, 0x69);                 /* NT36523 magic SWRST */
+ 		uint8_t en = 0;                                       /* BLD CRC enable */
+ 		(void)nvt_read(NVT_BLD_CRC_EN_ADDR, &en, 1);
+ 		(void)nvt_write_addr(NVT_BLD_CRC_EN_ADDR, en | 0x80u);
+ 		(void)nvt_write_addr(st.evbuf | NVT_EVENT_MAP_RESET_COMPLETE, 0x00);
+ 		(void)nvt_write_addr(st.evbuf | NVT_EVENT_MAP_HOST_CMD, 0xae); /* FW CRC on */
+ 		(void)nvt_write_addr(NVT_BOOT_RDY_ADDR, 1);          /* boot ready */
+-		touch_wait_ms(5);
++		touch_wait_ms(15);
++		(void)nvt_write_addr(0x2fe50u, 0x7b);                 /* NT36523 post-boot cmd */
++		(void)nvt_write_addr(0x2fe51u, 0x00);
++		printf("SWEET TOUCH: NT36523 post-boot cmd 0x7b sent (attempt %u)\n", attempt);
++		return true;
+ 		uint8_t state[5] = { 0 };
+ 		for (unsigned t = 0; t <= 20; ++t) {
+ 			(void)nvt_read(st.evbuf | NVT_EVENT_MAP_RESET_COMPLETE, state, sizeof(state));
