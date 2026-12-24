@@ -1,18 +1,51 @@
 --- a/bsd/dev/sweet_touch.c
 +++ b/bsd/dev/sweet_touch.c
-@@ -83,7 +83,7 @@
+@@ -81,27 +81,27 @@
+  * apollo-q-oss, drivers/input/touchscreen/nt36672c): nt36xxx_mem_map.h
+  * NT36675_memory_map and nvt_ts_check_chip_ver_trim().
   */
- #define NVT_SWRST_N8_ADDR    0x3f0feu       /* DT novatek,swrst-n8-addr */
+-#define NVT_SWRST_N8_ADDR    0x3f0feu       /* DT novatek,swrst-n8-addr */
++#define NVT_SWRST_N8_ADDR    0x1fb43eu      /* NT36532 swrst_sif_addr (pipa-t-oss) */
  #define NVT_SPI_RD_FAST_ADDR 0x3f310u       /* DT novatek,spi-rd-fast-addr */
 -#define NVT_TRIM_ADDR        0x1f64eu       /* page 0x1f600, offset 0x4e */
-+#define NVT_TRIM_ADDR        0x3f004u       /* NT36523/NT36532 trim ID */
++#define NVT_TRIM_ADDR        0x1fb104u      /* NT36532 chip_ver_trim_addr (pipa-t-oss) */
  #define NVT_TRIM_LEN         6              /* NT36675: 0c/0e xx xx 72 66 03 */
- #define NVT_EVENT_BUF_ADDR   0x22d00u       /* NT36675 EVENT_BUF_ADDR */
+-#define NVT_EVENT_BUF_ADDR   0x22d00u       /* NT36675 EVENT_BUF_ADDR */
++#define NVT_EVENT_BUF_ADDR   0x125800u      /* NT36532 EVENT_BUF_ADDR (pipa-t-oss) */
  #define NVT_POINT_DATA_LEN   65
-@@ -572,12 +572,17 @@
+ /* Host download with HW CRC (NT36675: carrier_system 2, hw_crc 2) */
+ #define NVT_EVENT_MAP_HOST_CMD 0x50u
+ #define NVT_EVENT_MAP_RESET_COMPLETE 0x60u
+ #define NVT_RESET_STATE_INIT 0xa0u
+ #define NVT_RESET_STATE_MAX  0xafu
+-#define NVT_BOOT_RDY_ADDR    0x3f10du
+-#define NVT_BLD_CRC_EN_ADDR  0x3f30eu
+-#define NVT_ILM_DES_ADDR     0x3f128u
+-#define NVT_ILM_LENGTH_ADDR  0x3f118u
+-#define NVT_G_ILM_CHECKSUM_ADDR 0x3f100u
+-#define NVT_DLM_DES_ADDR     0x3f12cu
+-#define NVT_DLM_LENGTH_ADDR  0x3f130u
+-#define NVT_G_DLM_CHECKSUM_ADDR 0x3f104u
+-#define NVT_BLD_ILM_DLM_CRC_ADDR 0x3f133u
+-#define NVT_R_ILM_CHECKSUM_ADDR 0x3f120u
+-#define NVT_R_DLM_CHECKSUM_ADDR 0x3f124u
++#define NVT_BOOT_RDY_ADDR    0x1fb50du
++#define NVT_BLD_CRC_EN_ADDR  0x1fb536u
++#define NVT_ILM_DES_ADDR     0x1fb528u
++#define NVT_ILM_LENGTH_ADDR  0x1fb518u
++#define NVT_G_ILM_CHECKSUM_ADDR 0x1fb500u
++#define NVT_DLM_DES_ADDR     0x1fb52cu
++#define NVT_DLM_LENGTH_ADDR  0x1fb530u
++#define NVT_G_DLM_CHECKSUM_ADDR 0x1fb504u
++#define NVT_BLD_ILM_DLM_CRC_ADDR 0x1fb533u
++#define NVT_R_ILM_CHECKSUM_ADDR 0x1fb520u
++#define NVT_R_DLM_CHECKSUM_ADDR 0x1fb524u
+ #define NVT_FW_CHUNK         4096u
+ #define NVT_MAX_PARTITIONS   32u
+@@ -572,12 +572,13 @@
  		nvt_set_crc_bank(NVT_DLM_DES_ADDR, nvt_parts[1].sram, NVT_DLM_LENGTH_ADDR,
  		    nvt_parts[1].size, NVT_G_DLM_CHECKSUM_ADDR, nvt_parts[1].crc);
-+		(void)nvt_write_addr(0x3f7e8u, 0x69);                 /* NT36523 magic SWRST */
++		(void)nvt_write_addr(0x1fc925u, 0x69);                /* NT36532 TX_AUTO_COPY_EN */
  		uint8_t en = 0;                                       /* BLD CRC enable */
  		(void)nvt_read(NVT_BLD_CRC_EN_ADDR, &en, 1);
  		(void)nvt_write_addr(NVT_BLD_CRC_EN_ADDR, en | 0x80u);
@@ -21,10 +54,6 @@
  		(void)nvt_write_addr(NVT_BOOT_RDY_ADDR, 1);          /* boot ready */
 -		touch_wait_ms(5);
 +		touch_wait_ms(15);
-+		(void)nvt_write_addr(0x2fe50u, 0x7b);                 /* NT36523 post-boot cmd */
-+		(void)nvt_write_addr(0x2fe51u, 0x00);
-+		printf("SWEET TOUCH: NT36523 post-boot cmd 0x7b sent (attempt %u)\n", attempt);
-+		return true;
  		uint8_t state[5] = { 0 };
  		for (unsigned t = 0; t <= 20; ++t) {
  			(void)nvt_read(st.evbuf | NVT_EVENT_MAP_RESET_COMPLETE, state, sizeof(state));
