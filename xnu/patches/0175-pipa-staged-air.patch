@@ -1,0 +1,78 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -116,6 +116,7 @@
+ #include "SweetSurface.h"
+ 
+ extern "C" bool sweet_touch_boost_active(void);
++extern "C" void sweet_cpufreq_boost(uint32_t ms);
+ extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
+ extern "C" bool sweet_gpu_surface_ready(uint32_t id, void *kernel, uint64_t size);     /* SweetGPU.cpp */
+ extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+@@ -254,6 +255,8 @@
+ 	uint8_t      *fXWeight;                 /* (0155) and how much of the next column, of 256 (smooth) */
+ 	uint32_t     *fLine;                    /* (0155) a source line blended between two, for one layer (smooth) */
+ 	bool          fAdaptive, fRefinePending;
++	uint8_t      *fAirScratch;   /* packed source, then scaled frame, owned by the present thread */
++	uint32_t      fAirCopies;
+ 	bool          fSmooth;                  /* (0155) sweetfb_smooth, default 1 */
+ 	/* (xnu 0156) page flips: frame 0 is the boot framebuffer (fPixels) */
+ 	int           fFlipCount;               /* 3, or 0: no flips */
+@@ -526,6 +529,15 @@
+ 	fFlipFront = 0;
+ 	fFlipPending = -1;
+ 	fFlipCount = fPixels != 0 ? sweet_flip_init(fPhys, fRowBytes, fHeight, &fFlipStride, fFlipPA, fFlipVA) : 0;
++	/* 0175: keep the scanout reservation unchanged. Only the Air canvas
++	 * without hardware flips needs this normal, non-DMA scratch memory. */
++	fAirScratch = NULL;
++	fAirCopies = 0;
++	if (smooth == 3 && fSmooth && fPixels && !fFlipCount && fWidth == 1800 &&
++	    fHeight == 2880 && fRowBytes == 7200 && fLogicalW == 1540 && fLogicalH == 2464) {
++		fAirScratch = (uint8_t *)IOMallocData(4ULL * fLogicalW * fLogicalH + (uint64_t)fRowBytes * fHeight);
++		IOLog("SWEET FB: Air staging %s, fixed bilinear\n", fAirScratch ? "ready" : "unavailable");
++	}
+ 	/* (xnu 0159) the frames as surfaces the GPU can draw into */
+ 	int scanOn = 1;
+ 	PE_parse_boot_argn("sweetscan", &scanOn, sizeof(scanOn));
+@@ -1233,7 +1245,41 @@
+ 					}
+ 				}
+ 				if (smooth && (uint32_t)(sx + w) <= fLogicalW + 2) {
+-					presentSmooth(src + start + (uint64_t)sy * row, row, sx, w, dy, h, px0, px1, py0, py1);
++					/* Snapshot a single full-screen BGRA layer before the expensive
++					 * scale. The producer reuses the two source surfaces. Keep all
++					 * partial, multi-layer and non-Air presents on the existing path. */
++					if (fAirScratch && mask == (1u << layer) && !sx && !sy && !dx && !dy &&
++					    (uint32_t)w == fLogicalW && (uint32_t)h == fLogicalH && !px0 && !py0 &&
++					    px1 == fWidth && py1 == fHeight && row >= fLogicalW * 4 &&
++					    s->pixelFormat == SWEET_FB_FORMAT_BGRA && s->planeCount <= 1 &&
++					    start <= s->memory->getLength() &&
++					    (uint64_t)(fLogicalH - 1) * row + fLogicalW * 4 <= s->memory->getLength() - start) {
++						const uint32_t packed = fLogicalW * 4;
++						const uintptr_t panel = fDraw;
++						const uint64_t t0 = mach_absolute_time();
++						if (!sweet_touch_boost_active()) {
++							sweet_cpufreq_boost(50);
++						}
++						for (uint32_t y = 0; y < fLogicalH; ++y) {
++							memcpy(fAirScratch + y * packed, (const void *)(src + start + (uint64_t)y * row), packed);
++						}
++						const uint64_t t1 = mach_absolute_time();
++						fDraw = (uintptr_t)(fAirScratch + packed * fLogicalH);
++						presentSmooth((uintptr_t)fAirScratch, packed, 0, w, 0, h, 0, px1, 0, py1);
++						const uint64_t t2 = mach_absolute_time();
++						memcpy((void *)panel, (const void *)fDraw, (uint64_t)fRowBytes * fHeight);
++						fDraw = panel;
++						if ((fAirCopies++ % 120) == 0) {
++							uint64_t inNs, scaleNs, outNs;
++							absolutetime_to_nanoseconds(mach_absolute_time() - t2, &outNs);
++							absolutetime_to_nanoseconds(t2 - t1, &scaleNs);
++							absolutetime_to_nanoseconds(t1 - t0, &inNs);
++							IOLog("SWEET FB: Air staged %u snapshot %llu scale %llu panel %llu us\n",
++							    fAirCopies, inNs / 1000ULL, scaleNs / 1000ULL, outNs / 1000ULL);
++						}
++					} else {
++						presentSmooth(src + start + (uint64_t)sy * row, row, sx, w, dy, h, px0, px1, py0, py1);
++					}
+ 					s->release();
+ 					continue;
+ 				}
