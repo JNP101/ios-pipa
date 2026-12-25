@@ -126,6 +126,7 @@ struct lx_radio {
 	int8_t signal;				/* dBm, of the last beacon of the network joined */
 	int last_error;
 	unsigned sent, sent_lost, received, received_group, eapol, rekeys;
+	unsigned long long last_rx, first_loss;
 	unsigned long long joined_at;		/* nanoseconds */
 };
 
@@ -510,7 +511,29 @@ linuxkpi_ieee80211_beacon_loss(struct ieee80211_vif *vif)
 void
 linuxkpi_ieee80211_connection_loss(struct ieee80211_vif *vif)
 {
-	printf("lx: the driver reports the connection lost\n");
+	/* A single firmware warning is common on channel changes. Only
+	 * invalidate the association after sustained silence and repeat loss. */
+	bool lost = false;
+	lx_os_lock();
+	struct lx_radio *radio = the_radio;
+	if (radio && vif && radio->vif == vif && radio->joined && !radio->joining) {
+		unsigned long long now = lx_os_nanoseconds();
+		if (radio->scan == 1 || now < radio->last_rx || now - radio->last_rx < 10000000000ull) {
+			radio->first_loss = 0;
+		} else if (!radio->first_loss || now < radio->first_loss || now - radio->first_loss > 30000000000ull) {
+			radio->first_loss = now;
+		} else if (now - radio->first_loss >= 2000000000ull) {
+			radio->joined = false;
+			radio->last_error = ECONNRESET;
+			lost = true;
+		}
+	}
+	lx_os_unlock();
+	if (lost) {
+		printf("lx: sustained connection loss, reporting link down\n");
+		lx_os_net_link(0);
+		lx_os_station_lost(ECONNRESET);
+	}
 }
 
 /* (the driver's recovery after its firmware has died, which nothing here goes through) */
@@ -601,6 +624,8 @@ heard(struct lx_radio *radio, const uint8_t *frame, unsigned length, unsigned fr
 	}
 	if (radio->sta != NULL && memcmp(radio->target.address, frame + 16, ETH_ALEN) == 0) {
 		radio->signal = (int8_t)signal;
+		radio->last_rx = network->last;
+		radio->first_loss = 0;
 	}
 	if (signal > network->signal) {
 		network->signal = (int8_t)signal;
@@ -822,6 +847,10 @@ ethernet_received(struct lx_radio *radio, struct sk_buff *skb)
 		handshake_message(radio, skb->data, skb->len);
 	} else if (radio->joined && skb->len >= 14) {
 		*(skb->data[0] & 1 ? &radio->received_group : &radio->received) += 1;
+		lx_os_lock();
+		radio->last_rx = lx_os_nanoseconds();
+		radio->first_loss = 0;
+		lx_os_unlock();
 		lx_os_net_input(skb->data, skb->len);
 	}
 }
@@ -1844,7 +1873,8 @@ station_join(struct lx_radio *radio, const struct hakios_sta_join *what)
 		}
 		radio->reached = IEEE80211_STA_AUTHORIZED;
 		radio->sent = radio->sent_lost = radio->received = radio->received_group = radio->rekeys = 0;
-		radio->joined_at = lx_os_nanoseconds();
+		radio->last_rx = radio->joined_at = lx_os_nanoseconds();
+		radio->first_loss = 0;
 		radio->signal = target->signal;
 		radio->joined = true;
 		lx_os_net_link(1);
@@ -1888,7 +1918,8 @@ station_join(struct lx_radio *radio, const struct hakios_sta_join *what)
 	}
 	radio->reached = IEEE80211_STA_AUTHORIZED;
 	radio->sent = radio->sent_lost = radio->received = radio->received_group = radio->rekeys = 0;
-	radio->joined_at = lx_os_nanoseconds();
+	radio->last_rx = radio->joined_at = lx_os_nanoseconds();
+	radio->first_loss = 0;
 	radio->signal = target->signal;
 	radio->joined = true;
 	lx_os_net_link(1);
