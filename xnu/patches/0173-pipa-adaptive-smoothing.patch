@@ -1,0 +1,125 @@
+--- a/bsd/dev/sweet_cpufreq.c
++++ b/bsd/dev/sweet_cpufreq.c
+@@ -57,6 +57,7 @@
+ extern int sweet_rpmh_ddr_set(bool top);                                                /* sweet_rpmh.c */
+ extern void sweet_cpu_top(char *out, size_t size, uint64_t window_abs);                 /* machine_routines.c (0155) */
+ extern void sweet_cpu_tame(uint64_t window_abs);                                        /* machine_routines.c (0160) */
++bool sweet_touch_boost_active(void);
+ void sweet_cpufreq_boost(uint32_t ms);                                                  /* (0160) SweetHID.cpp's touches */
+ void sweet_cpufreq_init(void);
+ extern void thread_set_thread_name(thread_t thread, const char *name);          /* (0157) */
+@@ -107,6 +108,12 @@
+ 
+ static struct cpufreq_domain cpufreq_dom[CPUFREQ_DOMAINS];
+ static volatile uint64_t boost_until;   /* (0160) mach time until which every domain is at its cap */
++bool
++sweet_touch_boost_active(void)
++{
++	return mach_absolute_time() < boost_until;
++}
++
+ static uint32_t boost_ms = BOOST_MS;
+ static bool governing;
+ 
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -115,6 +115,7 @@
+  */
+ #include "SweetSurface.h"
+ 
++extern "C" bool sweet_touch_boost_active(void);
+ extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
+ extern "C" bool sweet_gpu_surface_ready(uint32_t id, void *kernel, uint64_t size);     /* SweetGPU.cpp */
+ extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+@@ -252,6 +253,7 @@
+ 	uint32_t     *fXMap;                    /* a panel column's source column, for one layer */
+ 	uint8_t      *fXWeight;                 /* (0155) and how much of the next column, of 256 (smooth) */
+ 	uint32_t     *fLine;                    /* (0155) a source line blended between two, for one layer (smooth) */
++	bool          fAdaptive, fRefinePending;
+ 	bool          fSmooth;                  /* (0155) sweetfb_smooth, default 1 */
+ 	/* (xnu 0156) page flips: frame 0 is the boot framebuffer (fPixels) */
+ 	int           fFlipCount;               /* 3, or 0: no flips */
+@@ -274,7 +276,7 @@
+ 	void addClient(IOMobileFramebufferUserClient *client);
+ 	void removeClient(IOMobileFramebufferUserClient *client);
+ 	void swap(const uint8_t *rec);
+-	bool present(const uint8_t *rec);
++	bool present(const uint8_t *rec, bool smooth);
+ 	bool coversDisplay(const uint8_t *rec);         /* (0156) */
+ 	void presentSmooth(uint64_t base, uint64_t row, int32_t sx, int32_t w, int32_t dy, int32_t h,
+ 	    uint32_t px0, uint32_t px1, uint32_t py0, uint32_t py1);     /* (0155) */
+@@ -509,6 +511,11 @@
+ 	fXWeight = fFit && smooth ? (uint8_t *)IOMallocData(fWidth) : NULL;
+ 	fLine = fFit && smooth ? (uint32_t *)IOMallocData((fLogicalW + 4) * sizeof(uint32_t)) : NULL;
+ 	fSmooth = fXWeight != NULL && fLine != NULL;
++	fAdaptive = fSmooth && smooth == 2;
++	fRefinePending = false;
++	if (fAdaptive) {
++		IOLog("SWEET FB: adaptive smoothing during touch boost\n");
++	}
+ 	fLock = IOLockAlloc();
+ 	fClients = OSArray::withCapacity(4);
+ 	fSurface = sweet_surface_create_physical(fPhys, fWidth, fHeight, fRowBytes, SWEET_FB_FORMAT_BGRA);
+@@ -630,6 +637,12 @@
+ 		IOLockUnlock(fb->fLock);
+ 		return;
+ 	}
++	/* Repaint the latest swap once after the finger stops moving.
++	 * A newer swap always replaces the pending one under fLock. */
++	if (fb->fRefinePending && !sweet_touch_boost_active()) {
++		fb->fDirty = true;
++		fb->fRefinePending = false;
++	}
+ 	/* (xnu 0148) the copy is the present thread's: woken here */
+ 	if (fb->fDirty && (count % fb->fFlushTicks) == 0) {
+ 		fb->fPresentWanted = true;
+@@ -789,13 +802,14 @@
+ 			}
+ 		}
+ 		bool shown;
++		bool fast = fAdaptive && sweet_touch_boost_active();
+ 		if (gpuFrame >= 0) {
+ 			/* (0159) nothing to copy: once the GPU has finished drawing the frame, it is flipped to */
+ 			shown = sweet_gpu_surface_ready(fFlipSurf[gpuFrame]->id, NULL, 0);
+ 		} else {
+ 			fDraw = target >= 0 ? fFlipVA[target] : fFlipCount ? fFlipVA[fFlipPending >= 0 ? fFlipPending : fFlipFront] : fPixels;
+ 			fDrawRow = target >= 0 || (fFlipCount && fFlipPending >= 0) ? fFlipStride : fFlipCount ? fFrontStride : fRowBytes;
+-			shown = present(rec);
++			shown = present(rec, fSmooth && !fast);
+ 		}
+ 		int flipTo = gpuFrame >= 0 ? gpuFrame : target;
+ 		if (flipTo >= 0) {
+@@ -824,6 +838,7 @@
+ 		}
+ 		IOLockLock(fLock);
+ 		if (shown) {
++			fRefinePending = fast && gpuFrame < 0;
+ 			fStatShown++;
+ 			fStatCopy += spent;
+ 			if (spent > fStatCopyMost) {
+@@ -1090,7 +1105,7 @@
+ 
+ /* false: not shown, a surface of the frame is still being drawn by the GPU (SweetGPU.cpp) */
+ bool
+-AppleCLCD::present(const uint8_t *rec)
++AppleCLCD::present(const uint8_t *rec, bool smooth)
+ {
+ 	uint32_t mask = get32(rec, 0x104);
+ 
+@@ -1210,14 +1225,14 @@
+ 				for (uint32_t px = px0; px < px1; px++) {
+ 					int32_t xs = (int32_t)(px * fFitDen / fFitNum) - dx;
+ 					fXMap[px - px0] = (uint32_t)(sx + (xs < 0 ? 0 : xs >= w ? w - 1 : xs));
+-					if (fSmooth) {
++					if (smooth) {
+ 						/* (0155) Fraction of the next column in units of 1/fFitNum */
+ 						uint32_t fraction = px * fFitDen % fFitNum;
+ 						fXWeight[px - px0] = xs < 0 || xs + 1 >= w ? 0 :
+ 						    (uint8_t)(fraction * 256 / fFitNum);
+ 					}
+ 				}
+-				if (fSmooth && (uint32_t)(sx + w) <= fLogicalW + 2) {
++				if (smooth && (uint32_t)(sx + w) <= fLogicalW + 2) {
+ 					presentSmooth(src + start + (uint64_t)sy * row, row, sx, w, dy, h, px0, px1, py0, py1);
+ 					s->release();
+ 					continue;

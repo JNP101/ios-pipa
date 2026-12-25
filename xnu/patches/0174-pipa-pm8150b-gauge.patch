@@ -1,0 +1,165 @@
+--- a/bsd/dev/sweet_spmi.c
++++ b/bsd/dev/sweet_spmi.c
+@@ -88,9 +88,10 @@
+ {
+ 	/* Restrict access to the battery blocks; keys retain their own lanes. */
+ 	unsigned peripheral = addr >> 8;
+-	if (!sp_ready || !out || sid != 0 || addr > 0xffffu ||
+-	    (peripheral != 0x10 && peripheral != 0x11 && peripheral != 0x12 &&
+-	    peripheral != 0x13 && peripheral != 0x48)) {
++	bool charger = peripheral >= 0x10 && peripheral <= 0x13;
++	bool pm6150 = sid == 0 && (charger || peripheral == 0x48);
++	bool pm8150b = sid == 2 && (charger || peripheral == 0x40 || peripheral == 0x41);
++	if (!sp_ready || !out || addr > 0xffffu || !(pm6150 || pm8150b)) {
+ 		return -1;
+ 	}
+ 	IOLockLock(sp_lock);
+--- a/iokit/Kernel/arm/SweetBattery.cpp
++++ b/iokit/Kernel/arm/SweetBattery.cpp
+@@ -2,6 +2,7 @@
+  * Built-in iOS battery bring-up service. Default: 100%, AC, not charging.
+  * sweetbattery=1: read-only PM6150 polling every 30 seconds; voltage-derived
+  * SOC is an UNCALIBRATED estimate, not a replacement for the Linux QG algo.
++ * sweetbattery=2: Xiaomi Pad 6 PM8150B Gen4 gauge on SID 2, read only.
+  * See report.md for binary evidence, register provenance and integration.
+  */
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+@@ -26,7 +27,7 @@
+ private:
+ 	IOWorkLoop *fLoop;
+ 	IOTimerEventSource *fTimer;
+-	bool fTimerAdded, fRunning, fReal;
++	bool fTimerAdded, fRunning, fReal, fPipa;
+ 	int fLastMode;
+ 	void putNumber(const char *key, UInt32 value);
+ 	void putBool(const char *key, bool value);
+@@ -35,7 +36,7 @@
+ 	void poll(void);
+ 	static void timerFired(OSObject *owner, IOTimerEventSource *sender);
+ 	static IOReturn stopPolling(OSObject *owner, void *, void *, void *, void *);
+-	static bool readWord(unsigned address, uint16_t *value);
++	bool readWord(unsigned address, uint16_t *value);
+ 	static unsigned estimatePercent(unsigned mv);
+ };
+ OSDefineMetaClassAndStructors(SweetBattery, IOPMPowerSource);
+@@ -51,7 +52,7 @@
+ 	}
+ 	fLoop = NULL;
+ 	fTimer = NULL;
+-	fTimerAdded = fRunning = fReal = false;
++	fTimerAdded = fRunning = fReal = fPipa = false;
+ 	if (dictionary) {
+ 		OSCollectionIterator *it = OSCollectionIterator::withCollection(dictionary);
+ 		if (!it) {
+@@ -101,11 +102,11 @@
+ SweetBattery::publish(unsigned percent, unsigned mv, int ma, bool external,
+     bool capable, bool charging, bool full, bool measured, bool currentValid)
+ {
+-	/* Use consistent mAh units (DT nominal=5020). powerd computes C*100/M. */
+-	const unsigned capacity = (5020u * percent + 50u) / 100u;
++	const unsigned design = fPipa ? 8840u : 5020u;
++	const unsigned capacity = (design * percent + 50u) / 100u;
+ 	setBatteryInstalled(true);
+ 	setCurrentCapacity(capacity);
+-	setMaxCapacity(5020);
++	setMaxCapacity(design);
+ 	setExternalConnected(external);
+ 	setExternalChargeCapable(capable);
+ 	setIsCharging(charging);
+@@ -119,14 +120,14 @@
+ 	putBool("FullyCharged", full);
+ 	putBool("AppleRawExternalConnected", external);
+ 	putNumber("AppleRawCurrentCapacity", capacity);
+-	putNumber("AppleRawMaxCapacity", 5020);
+-	putNumber("DesignCapacity", 5020);
++	putNumber("AppleRawMaxCapacity", design);
++	putNumber("DesignCapacity", design);
+ 	putNumber("InstantAmperage", (UInt32)ma);
+ 	/* iOS battery convention: centidegrees C; fixed 25 C, NOT measured. */
+ 	putNumber("Temperature", 2500);
+ 	putBool("SweetBatteryHardwareSampleValid", measured);
+ 	putBool("SweetBatteryCurrentValid", currentValid);
+-	putBool("SweetBatterySOCEstimated", measured);
++	putBool("SweetBatterySOCEstimated", measured && !fPipa);
+ 	putBool("SweetBatteryTemperatureEstimated", true);
+ 	putBool("SweetBatteryFallback", !measured);
+ 	putNumber("SweetBatteryPercent", percent);
+@@ -137,7 +138,7 @@
+ 		const char *keys[] = {kIOBatteryCurrentChargeKey, kIOBatteryCapacityKey,
+ 		    kIOBatteryVoltageKey, kIOBatteryAmperageKey, kIOBatteryCycleCountKey,
+ 		    kIOBatteryFlagsKey};
+-		UInt32 values[] = {capacity, 5020, mv, (UInt32)ma, 0,
++		UInt32 values[] = {capacity, design, mv, (UInt32)ma, 0,
+ 		    (UInt32)(kIOBatteryInstalled | (external ? kIOBatteryChargerConnect : 0) |
+ 		    (charging ? kIOBatteryCharge : 0))};
+ 		for (unsigned i = 0; i < sizeof(values) / sizeof(values[0]); ++i) {
+@@ -152,9 +153,9 @@
+ 	}
+ 	updateStatus(); /* Flush PS properties and send 0xe0024100 on change. */
+ 	int mode = measured ? 1 : 0;
+-	if (mode != fLastMode) {
++	if (mode != fLastMode || fPipa) {
+ 		IOLog("SWEET BATTERY: %s, %u%% %umV external=%d charging=%d\n",
+-		    measured ? "PM6150 / estimated SOC" : "static fallback",
++		    !measured ? "static fallback" : (fPipa ? "PM8150B" : "PM6150 / estimated SOC"),
+ 		    percent, mv, external, charging);
+ 		fLastMode = mode;
+ 	}
+@@ -169,8 +170,8 @@
+ 	uint16_t previous = 0;
+ 	for (unsigned attempt = 0; attempt < 4; ++attempt) {
+ 		uint8_t lo, hi;
+-		if (sweet_spmi_read(0, address, &lo) ||
+-		    sweet_spmi_read(0, address + 1, &hi)) {
++		if (sweet_spmi_read(fPipa ? 2 : 0, address, &lo) ||
++		    sweet_spmi_read(fPipa ? 2 : 0, address + 1, &hi)) {
+ 			return false;
+ 		}
+ 		uint16_t next = (uint16_t)((unsigned)lo | ((unsigned)hi << 8));
+@@ -206,6 +207,36 @@
+ void
+ SweetBattery::poll(void)
+ {
++	if (fPipa && fReal) {
++		/* Gen4: the SOC byte and its hardware shadow must agree.
++		 * VBATT is unsigned, IBATT is signed with negative charging. */
++		uint16_t soc = 0, voltage = 0, current = 0;
++		if (!readWord(0x4009, &soc) || (soc & 255u) != (soc >> 8) ||
++		    !readWord(0x41a0, &voltage)) {
++			IOLog("SWEET BATTERY: PM8150B gauge read failed\n");
++		} else {
++			unsigned mv = ((uint64_t)voltage * 122070u + 500000u) / 1000000u;
++			if (mv >= 2800 && mv <= 4600) {
++				unsigned percent = ((soc & 255u) * 100u + 127u) / 255u;
++				uint8_t usb = 0, state = 0;
++				bool external = !sweet_spmi_read(2, 0x1310, &usb) && (usb & 0x10u);
++				bool status = !sweet_spmi_read(2, 0x1006, &state);
++				state &= 7u;
++				bool charging = external && status && state >= 1 && state <= 4;
++				bool full = external && status && state == 5 && percent == 100;
++				bool haveCurrent = readWord(0x41a2, &current) && current != 0x8000;
++				int ma = haveCurrent ? (int)(-((int64_t)(int16_t)current * 488281) / 1000000) : 0;
++				publish(percent, mv, ma, external, external, charging, full, true, haveCurrent);
++				return;
++			}
++			IOLog("SWEET BATTERY: PM8150B invalid voltage %u mV\n", mv);
++		}
++		/* Preserve a good sample across a transient SPMI read failure. */
++		if (fLastMode != 1) {
++			publish(100, 4200, 0, false, false, false, false, false, false);
++		}
++		return;
++	}
+ 	uint8_t type, present, usb, path, charger, error, temperature;
+ 	uint16_t rawVoltage;
+ 	bool valid = fReal &&
+@@ -264,7 +295,8 @@
+ 	}
+ 	int real = 0;
+ 	(void)PE_parse_boot_argn("sweetbattery", &real, sizeof(real));
+-	fReal = real == 1 && sweet_spmi_init() == 0;
++	fPipa = real == 2;
++	fReal = (real == 1 || fPipa) && sweet_spmi_init() == 0;
+ 	/* Publish a complete source BEFORE registerService wakes powerd. */
+ 	poll();
+ 	if (fReal) {

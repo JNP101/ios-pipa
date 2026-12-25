@@ -94,10 +94,17 @@ jobs:
 
       - name: Deps
         run: |
-          brew install jq gum bash cmake ninja
-          # build.sh only checks that xcodes exists (Xcode is preinstalled); no bottle on macOS 14
-          printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/xcodes >/dev/null
-          sudo chmod +x /usr/local/bin/xcodes
+          # The pinned build script uses gum only for the interactive version
+          # chooser and xcodes only to install Xcode. CI supplies both inputs.
+          : "${MACOS_VERSION:?Missing macOS version}"
+          for tool in jq cmake ninja; do
+            if ! command -v "$tool" >/dev/null; then
+              brew install "$tool"
+            fi
+          done
+          grep -qx '    install_deps' dxb/build.sh
+          sed -i '' '/^    install_deps$/d' dxb/build.sh
+          bash -n dxb/build.sh
           sw_vers
           ls -d /Applications/Xcode*.app
           XC=$(ls -d /Applications/Xcode_*.app | sort -V | head -1)
