@@ -89,7 +89,7 @@
  	memcpy(fPending, rec, SWEET_FB_SWAP_REC_SIZE);
  	fDirty = true;
  	fStatSwaps++;                   /* (xnu 0148) */
-@@ -1113,6 +1143,100 @@
+@@ -1113,6 +1143,110 @@
  	if ((++sweet_fb_swap_count % 1000) == 0) {
  		IOLog("SWEET FB: %llu swaps\n", sweet_fb_swap_count);
  	}
@@ -122,7 +122,12 @@
 +		}
 +		fScaleWaiting = false;
 +		if (task == fScaleProducer && fScaleRequested && !fScaleTaken) {
-+			if (md->writeBytes(0, fAirScratch, input) == input) {
++			if (md->prepare() != kIOReturnSuccess) {
++				IOLockUnlock(fScaleLock);
++				return kIOReturnIOError;
++			}
++			bool copied = md->writeBytes(0, fAirScratch, input) == input;
++			if (md->complete() == kIOReturnSuccess && copied) {
 +				args->structureOutputDescriptorSize = input;
 +				args->scalarOutput[0] = fScaleTicket;
 +				fScaleTaken = true;
@@ -133,7 +138,12 @@
 +		}
 +	} else if (task == fScaleProducer && !fetch && fScaleRequested && fScaleTaken &&
 +	    !fScaleDone && args->scalarInput[0] == fScaleTicket) {
-+		if (md->readBytes(0, fAirScratch + input, output) == output) {
++		if (md->prepare() != kIOReturnSuccess) {
++			IOLockUnlock(fScaleLock);
++			return kIOReturnIOError;
++		}
++		bool copied = md->readBytes(0, fAirScratch + input, output) == output;
++		if (md->complete() == kIOReturnSuccess && copied) {
 +			fScaleDone = true;
 +			ret = kIOReturnSuccess;
 +			IOLockWakeup(fScaleLock, &fScaleDone, true);
@@ -190,7 +200,7 @@
  }
  
  /* false: not shown, a surface of the frame is still being drawn by the GPU (SweetGPU.cpp) */
-@@ -1265,13 +1389,23 @@
+@@ -1265,13 +1399,23 @@
  						}
  						const uint64_t t1 = mach_absolute_time();
  						fDraw = (uintptr_t)(fAirScratch + packed * fLogicalH);
@@ -217,7 +227,7 @@
  							absolutetime_to_nanoseconds(t2 - t1, &scaleNs);
  							absolutetime_to_nanoseconds(t1 - t0, &inNs);
  							IOLog("SWEET FB: Air staged %u snapshot %llu scale %llu panel %llu us\n",
-@@ -1429,6 +1563,9 @@
+@@ -1429,6 +1573,9 @@
  		IOLockUnlock(fFB->fLock);
  		outCount = 1;
  		break;
@@ -227,7 +237,7 @@
  	case kSweetFBScan: {
  		/* (xnu 0159) a structure in and out; returned here (the end of this method clears structure outputs) */
  		struct sweet_scan_request r;
-@@ -1450,7 +1587,7 @@
+@@ -1450,7 +1597,7 @@
  			break;
  		}
  		memcpy(rec, args->structureInput, sizeof(rec));
