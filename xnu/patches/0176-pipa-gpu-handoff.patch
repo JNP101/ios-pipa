@@ -1,0 +1,238 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -142,6 +142,7 @@
+ #include <pexpert/pexpert.h>
+ #include <kern/clock.h>
+ #include <kern/thread.h>
++#include <kern/task.h>
+ #include <sys/proc.h>
+ 
+ enum {
+@@ -257,6 +258,16 @@
+ 	bool          fAdaptive, fRefinePending;
+ 	uint8_t      *fAirScratch;   /* packed source, then scaled frame, owned by the present thread */
+ 	uint32_t      fAirCopies;
++	/* Air mode 4: one snapshot in flight, accepted only from the task
++	 * that submitted the swap. No raw addresses pass through this ABI. */
++	IOLock *fScaleLock;
++	task_t fScaleProducer, fScalePending;
++	bool fScaleRequested, fScaleTaken, fScaleDone, fScaleWaiting;
++	uint32_t fScaleTicket, fGpuCopies, fGpuMisses, fSyncs, fLate;
++	volatile uint32_t *fPipaIntf;
++	bool scaleAir(void);
++	IOReturn scaleExchange(uint32_t op, IOExternalMethodArguments *args, task_t task);
++	void alignAir(void);
+ 	bool          fSmooth;                  /* (0155) sweetfb_smooth, default 1 */
+ 	/* (xnu 0156) page flips: frame 0 is the boot framebuffer (fPixels) */
+ 	int           fFlipCount;               /* 3, or 0: no flips */
+@@ -278,7 +289,7 @@
+ 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+ 	void addClient(IOMobileFramebufferUserClient *client);
+ 	void removeClient(IOMobileFramebufferUserClient *client);
+-	void swap(const uint8_t *rec);
++	void swap(const uint8_t *rec, task_t producer);
+ 	bool present(const uint8_t *rec, bool smooth);
+ 	bool coversDisplay(const uint8_t *rec);         /* (0156) */
+ 	void presentSmooth(uint64_t base, uint64_t row, int32_t sx, int32_t w, int32_t dy, int32_t h,
+@@ -533,9 +544,20 @@
+ 	 * without hardware flips needs this normal, non-DMA scratch memory. */
+ 	fAirScratch = NULL;
+ 	fAirCopies = 0;
+-	if (smooth == 3 && fSmooth && fPixels && !fFlipCount && fWidth == 1800 &&
++	fScaleLock = NULL;
++	fPipaIntf = NULL;
++	fScaleProducer = fScalePending = TASK_NULL;
++	fScaleRequested = fScaleTaken = fScaleDone = fScaleWaiting = false;
++	fScaleTicket = fGpuCopies = fGpuMisses = fSyncs = fLate = 0;
++	if ((smooth == 3 || smooth == 4) && fSmooth && fPixels && !fFlipCount && fWidth == 1800 &&
+ 	    fHeight == 2880 && fRowBytes == 7200 && fLogicalW == 1540 && fLogicalH == 2464) {
+ 		fAirScratch = (uint8_t *)IOMallocData(4ULL * fLogicalW * fLogicalH + (uint64_t)fRowBytes * fHeight);
++		if (smooth == 4 && fAirScratch) {
++			fScaleLock = IOLockAlloc();
++			/* Same read-only INTF1/2 counters as sweet_fb_probe. */
++			fPipaIntf = (volatile uint32_t *)ml_io_map(0x0ae6b800, 0x1000);
++			IOLog("SWEET FB: Air GPU handoff %d dual counters %d\n", fScaleLock != NULL, fPipaIntf != NULL);
++		}
+ 		IOLog("SWEET FB: Air staging %s, fixed bilinear\n", fAirScratch ? "ready" : "unavailable");
+ 	}
+ 	/* (xnu 0159) the frames as surfaces the GPU can draw into */
+@@ -762,6 +784,12 @@
+ 			continue;
+ 		}
+ 		memcpy(rec, fPending, SWEET_FB_SWAP_REC_SIZE);
++		task_t producer = fScalePending;
++		if (fScaleLock) {
++			IOLockLock(fScaleLock);
++			fScaleProducer = producer;
++			IOLockUnlock(fScaleLock);
++		}
+ 		fDirty = false;
+ 		IOLockUnlock(fLock);
+ 		uint64_t began = mach_absolute_time();
+@@ -866,6 +894,7 @@
+ 		} else {
+ 			/* the GPU is still drawing a surface of this frame: again, unless a newer one has come meanwhile */
+ 			fStatBusy++;
++			if (!fDirty) fScalePending = producer;
+ 			if (!fDirty) {
+ 				memcpy(fPending, rec, SWEET_FB_SWAP_REC_SIZE);
+ 				fDirty = true;
+@@ -1103,9 +1132,10 @@
+  * default 10 Hz).
+  */
+ void
+-AppleCLCD::swap(const uint8_t *rec)
++AppleCLCD::swap(const uint8_t *rec, task_t producer)
+ {
+ 	IOLockLock(fLock);
++	fScalePending = producer;
+ 	memcpy(fPending, rec, SWEET_FB_SWAP_REC_SIZE);
+ 	fDirty = true;
+ 	fStatSwaps++;                   /* (xnu 0148) */
+@@ -1113,6 +1143,100 @@
+ 	if ((++sweet_fb_swap_count % 1000) == 0) {
+ 		IOLog("SWEET FB: %llu swaps\n", sweet_fb_swap_count);
+ 	}
++}
++
++/* Only a client from the active compositor task may join. The worker
++ * submits no pointers, only exact-size IOKit transfers and a frame ticket.
++ * Never sleep holding fLock. Late output cannot replace a newer frame. */
++IOReturn
++AppleCLCD::scaleExchange(uint32_t op, IOExternalMethodArguments *args, task_t task)
++{
++	if (!fScaleLock || task != current_task()) return kIOReturnUnsupported;
++	char name[32] = {};
++	proc_selfname(name, sizeof(name));
++	if (strcmp(name, "backboardd")) return kIOReturnNotPermitted;
++	const uint32_t input = 1540u * 2464 * 4, output = 1800u * 2880 * 4;
++	bool fetch = op == 201;
++	IOMemoryDescriptor *md = fetch ? args->structureOutputDescriptor : args->structureInputDescriptor;
++	if (!md || md->getLength() != (fetch ? input : output) ||
++	    (fetch ? (args->scalarOutputCount != 1 || !args->scalarOutput) :
++	    (args->scalarInputCount != 1 || !args->scalarInput))) return kIOReturnBadArgument;
++	IOReturn ret = kIOReturnNotReady;
++	IOLockLock(fScaleLock);
++	if (task == fScaleProducer && fetch && !fScaleWaiting && !fScaleTaken) {
++		fScaleWaiting = true;
++		if (!fScaleRequested) {
++			uint64_t deadline;
++			clock_interval_to_deadline(50, NSEC_PER_MSEC, &deadline);
++			IOLockSleepDeadline(fScaleLock, &fScaleRequested, deadline, THREAD_ABORTSAFE);
++		}
++		fScaleWaiting = false;
++		if (task == fScaleProducer && fScaleRequested && !fScaleTaken) {
++			if (md->writeBytes(0, fAirScratch, input) == input) {
++				args->structureOutputDescriptorSize = input;
++				args->scalarOutput[0] = fScaleTicket;
++				fScaleTaken = true;
++				ret = kIOReturnSuccess;
++			} else {
++				ret = kIOReturnIOError;
++			}
++		}
++	} else if (task == fScaleProducer && !fetch && fScaleRequested && fScaleTaken &&
++	    !fScaleDone && args->scalarInput[0] == fScaleTicket) {
++		if (md->readBytes(0, fAirScratch + input, output) == output) {
++			fScaleDone = true;
++			ret = kIOReturnSuccess;
++			IOLockWakeup(fScaleLock, &fScaleDone, true);
++		} else {
++			ret = kIOReturnIOError;
++		}
++	}
++	IOLockUnlock(fScaleLock);
++	return ret;
++}
++
++bool
++AppleCLCD::scaleAir(void)
++{
++	if (!fScaleLock) return false;
++	IOLockLock(fScaleLock);
++	bool scaled = false;
++	if (fScaleWaiting && fScaleProducer != TASK_NULL) {
++		uint64_t deadline;
++		clock_interval_to_deadline(25, NSEC_PER_MSEC, &deadline);
++		++fScaleTicket;
++		fScaleRequested = true;
++		IOLockWakeup(fScaleLock, &fScaleRequested, true);
++		IOLockSleepDeadline(fScaleLock, &fScaleDone, deadline, THREAD_UNINT);
++		scaled = fScaleDone;
++		fScaleRequested = fScaleTaken = fScaleDone = false;
++		if (scaled) ++fGpuCopies;
++		else ++fGpuMisses;
++	}
++	IOLockUnlock(fScaleLock);
++	return scaled;
++}
++
++/* Both halves refresh at 120 Hz on pipa. Observe the same two counters
++ * as the boot probe, without changing pipe state or addressing extra
++ * physical RAM. This narrows the front-buffer copy window, not a flip. */
++void
++AppleCLCD::alignAir(void)
++{
++	if (!fPipaIntf) return;
++	volatile uint32_t *left = fPipaIntf + 0xac / 4;
++	volatile uint32_t *right = fPipaIntf + 0x8ac / 4;
++	uint32_t l = *left, r = *right;
++	uint64_t end;
++	clock_interval_to_deadline(10, NSEC_PER_MSEC, &end);
++	do {
++		if (*left != l && *right != r) {
++			++fSyncs;
++			return;
++		}
++		IODelay(100);
++	} while (mach_absolute_time() < end);
++	if (++fLate >= 3 && !fSyncs) fPipaIntf = NULL;
+ }
+ 
+ /* false: not shown, a surface of the frame is still being drawn by the GPU (SweetGPU.cpp) */
+@@ -1265,13 +1389,23 @@
+ 						}
+ 						const uint64_t t1 = mach_absolute_time();
+ 						fDraw = (uintptr_t)(fAirScratch + packed * fLogicalH);
+-						presentSmooth((uintptr_t)fAirScratch, packed, 0, w, 0, h, 0, px1, 0, py1);
++						if (!scaleAir()) {
++							presentSmooth((uintptr_t)fAirScratch, packed, 0, w, 0, h, 0, px1, 0, py1);
++						}
+ 						const uint64_t t2 = mach_absolute_time();
++						alignAir();
++						const uint64_t t3 = mach_absolute_time();
+ 						memcpy((void *)panel, (const void *)fDraw, (uint64_t)fRowBytes * fHeight);
+ 						fDraw = panel;
+-						if ((fAirCopies++ % 120) == 0) {
++						if ((fAirCopies++ % (fScaleLock ? 30 : 120)) == 0) {
+ 							uint64_t inNs, scaleNs, outNs;
+-							absolutetime_to_nanoseconds(mach_absolute_time() - t2, &outNs);
++							absolutetime_to_nanoseconds(mach_absolute_time() - t3, &outNs);
++							if (fScaleLock) {
++								uint64_t waitNs;
++								absolutetime_to_nanoseconds(t3 - t2, &waitNs);
++								IOLog("SWEET FB: Air GPU %u/%u timeout %u sync %u late %u wait %llu us\n",
++								    fGpuCopies, fAirCopies, fGpuMisses, fSyncs, fLate, waitNs / 1000ULL);
++							}
+ 							absolutetime_to_nanoseconds(t2 - t1, &scaleNs);
+ 							absolutetime_to_nanoseconds(t1 - t0, &inNs);
+ 							IOLog("SWEET FB: Air staged %u snapshot %llu scale %llu panel %llu us\n",
+@@ -1429,6 +1563,9 @@
+ 		IOLockUnlock(fFB->fLock);
+ 		outCount = 1;
+ 		break;
++	case 201:   /* Air: fetch packed source from current presenter */
++	case 202:   /* Air: return a completed BGRA scale */
++		return fFB->scaleExchange(selector, args, fTask);
+ 	case kSweetFBScan: {
+ 		/* (xnu 0159) a structure in and out; returned here (the end of this method clears structure outputs) */
+ 		struct sweet_scan_request r;
+@@ -1450,7 +1587,7 @@
+ 			break;
+ 		}
+ 		memcpy(rec, args->structureInput, sizeof(rec));
+-		fFB->swap(rec);
++		fFB->swap(rec, fTask);
+ 		break;
+ 	}
+ 	case kSweetFBGetID:
