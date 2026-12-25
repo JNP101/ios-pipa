@@ -1,0 +1,102 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -245,6 +245,7 @@
+ 	uint32_t      fStatSwaps, fStatShown, fStatBusy, fStatTicks, fStatSkipped;
+ 	/* (xnu 0150) the presented display scaled onto the panel (sweetfb_fit, default 1) */
+ 	bool          fFit;
++	int32_t       fFitNum, fFitDen;         /* panel pixels per logical pixel */
+ 	int32_t       fFitBand;                 /* black lines above it (0152: < 0: lines of it left out above) */
+ 	uint32_t      fFitHeight;               /* the lines it takes, scaled (0152: may be more than the panel's) */
+ 	uint32_t      fFitTop, fFitEnd;         /* (0152) the panel lines it shows: [fFitTop, fFitEnd) */
+@@ -477,8 +478,21 @@
+ 	/* (xnu 0150) scaled to fit, when the presented display is the iPhone X's and 24/25 of it fits the panel */
+ 	int fit = 1;
+ 	PE_parse_boot_argn("sweetfb_fit", &fit, sizeof(fit));
+-	fFitHeight = fLogicalH * SWEET_FB_FIT_NUM / SWEET_FB_FIT_DEN;
+-	fFit = fit != 0 && fLogicalW != fWidth && fLogicalW * SWEET_FB_FIT_NUM / SWEET_FB_FIT_DEN == fWidth &&
++	fFitNum = SWEET_FB_FIT_NUM;
++	fFitDen = SWEET_FB_FIT_DEN;
++	/* Pad 6 at 309 ppi, targeting 264 ppi at 2x. The ADT canvas must
++	 * match. sweetfb_native=1 keeps HID normalized across the full panel. */
++	int air = 0;
++	PE_parse_boot_argn("sweetfb_air", &air, sizeof(air));
++	if (air && native && fit && fWidth == 1800 && fHeight == 2880) {
++		fLogicalW = 1540;
++		fLogicalH = 2464;
++		fFitNum = 90;
++		fFitDen = 77;
++		fOffX = fOffY = 0;
++	}
++	fFitHeight = fLogicalH * fFitNum / fFitDen;
++	fFit = fit != 0 && fLogicalW != fWidth && fLogicalW * fFitNum / fFitDen == fWidth &&
+ 	    fFitHeight <= fHeight + 8;
+ 	/* (0152) centred; taller than the panel: the lines over left out, the odd one above (a floor, not C's truncation) */
+ 	fFitBand = ((int32_t)fHeight - (int32_t)fFitHeight - ((int32_t)fFitHeight > (int32_t)fHeight ? 1 : 0)) / 2;
+@@ -992,12 +1006,12 @@
+ 		c1 = (uint32_t)(sx + w - 1);
+ 	}
+ 	for (uint32_t py = py0; py < py1; py++) {
+-		int32_t at = ((int32_t)py - fFitBand) * SWEET_FB_FIT_DEN;
+-		int32_t ys = at / SWEET_FB_FIT_NUM - dy;
+-		uint32_t fraction = (uint32_t)(at % SWEET_FB_FIT_NUM);
++		int32_t at = ((int32_t)py - fFitBand) * fFitDen;
++		int32_t ys = at / fFitNum - dy;
++		uint32_t fraction = (uint32_t)(at % fFitNum);
+ 		int32_t ya = ys < 0 ? 0 : ys >= h ? h - 1 : ys;
+ 		int32_t yb = ya + 1 < h ? ya + 1 : ya;
+-		uint32_t wy = yb == ya ? 0 : fraction * 256 / SWEET_FB_FIT_NUM;
++		uint32_t wy = yb == ya ? 0 : fraction * 256 / fFitNum;
+ 		const uint32_t *a = (const uint32_t *)(base + (uint64_t)ya * row);
+ 		const uint32_t *line = a;
+ 
+@@ -1172,8 +1186,8 @@
+ 		}
+ 		if (fFit) {
+ 			/*
+-			 * (xnu 0150) Scaled by 24/25 onto the panel, the nearest pixel: a panel pixel (px, py) shows
+-			 * the presented one (px * 25/24, (py - band) * 25/24); its rows go out in order (the panel's
++			 * (xnu 0150) Scale onto the panel using the nearest source pixel.
++			 * Read rows in order (the panel's
+ 			 * memory is write-combining).
+ 			 */
+ 			if (w > (int32_t)s->width - sx) {
+@@ -1185,22 +1199,22 @@
+ 			uint64_t end = start + (uint64_t)(sy + h - 1) * row + (uint64_t)(sx + w) * 4;
+ 			if (src != 0 && bpe == 4 && w > 0 && h > 0 && s->elementWidth == 1 && s->elementHeight == 1 &&
+ 			    s->memory != NULL && end <= s->memory->getLength()) {
+-				uint32_t px0 = (uint32_t)dx * SWEET_FB_FIT_NUM / SWEET_FB_FIT_DEN;
+-				uint32_t px1 = (uint32_t)(dx + w) * SWEET_FB_FIT_NUM / SWEET_FB_FIT_DEN;
+-				int32_t qy0 = (int32_t)((uint32_t)dy * SWEET_FB_FIT_NUM / SWEET_FB_FIT_DEN) + fFitBand;
+-				int32_t qy1 = (int32_t)((uint32_t)(dy + h) * SWEET_FB_FIT_NUM / SWEET_FB_FIT_DEN) + fFitBand;
++				uint32_t px0 = (uint32_t)dx * fFitNum / fFitDen;
++				uint32_t px1 = (uint32_t)(dx + w) * fFitNum / fFitDen;
++				int32_t qy0 = (int32_t)((uint32_t)dy * fFitNum / fFitDen) + fFitBand;
++				int32_t qy1 = (int32_t)((uint32_t)(dy + h) * fFitNum / fFitDen) + fFitBand;
+ 				uint32_t py0 = qy0 < (int32_t)fFitTop ? fFitTop : (uint32_t)qy0;
+ 				uint32_t py1 = qy1 > (int32_t)fFitEnd ? fFitEnd : qy1 < 0 ? 0 : (uint32_t)qy1;
+ 
+ 				px1 = px1 > fWidth ? fWidth : px1;
+ 				for (uint32_t px = px0; px < px1; px++) {
+-					int32_t xs = (int32_t)(px * SWEET_FB_FIT_DEN / SWEET_FB_FIT_NUM) - dx;
++					int32_t xs = (int32_t)(px * fFitDen / fFitNum) - dx;
+ 					fXMap[px - px0] = (uint32_t)(sx + (xs < 0 ? 0 : xs >= w ? w - 1 : xs));
+ 					if (fSmooth) {
+-						/* (0155) px * 25 = 24 * column + fraction: the fraction (of 24) of the next column */
+-						uint32_t fraction = px * SWEET_FB_FIT_DEN % SWEET_FB_FIT_NUM;
++						/* (0155) Fraction of the next column in units of 1/fFitNum */
++						uint32_t fraction = px * fFitDen % fFitNum;
+ 						fXWeight[px - px0] = xs < 0 || xs + 1 >= w ? 0 :
+-						    (uint8_t)(fraction * 256 / SWEET_FB_FIT_NUM);
++						    (uint8_t)(fraction * 256 / fFitNum);
+ 					}
+ 				}
+ 				if (fSmooth && (uint32_t)(sx + w) <= fLogicalW + 2) {
+@@ -1209,7 +1223,7 @@
+ 					continue;
+ 				}
+ 				for (uint32_t py = py0; py < py1; py++) {
+-					int32_t ys = ((int32_t)py - fFitBand) * SWEET_FB_FIT_DEN / SWEET_FB_FIT_NUM - dy;
++					int32_t ys = ((int32_t)py - fFitBand) * fFitDen / fFitNum - dy;
+ 					const uint32_t *from = (const uint32_t *)(src + start +
+ 					    (uint64_t)(sy + (ys < 0 ? 0 : ys >= h ? h - 1 : ys)) * row);
+ 					uint32_t *to = (uint32_t *)(fDraw + (uint64_t)py * fDrawRow) + px0;
