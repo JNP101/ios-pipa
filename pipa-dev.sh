@@ -61,7 +61,7 @@ cmd_build() {
       case "$kernel_dir" in
         stage) marker='Air staged' ;;
         phase) marker='Air phase hits' ;;
-        flip)  marker='pipa self-test PASSED' ;;
+        flip)  marker='work-steal threads' ;;
         touch) marker='SWEET HID: Air edge' ;;
         batch) marker='Air crossed' ;;
         scale) marker='Air GPU handoff' ;;

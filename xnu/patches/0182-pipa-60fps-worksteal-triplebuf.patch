@@ -1,0 +1,541 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -257,26 +257,39 @@
+ 	uint32_t      fFitTop, fFitEnd;         /* (0152) the panel lines it shows: [fFitTop, fFitEnd) */
+ 	uint32_t     *fXMap;                    /* a panel column's source column, for one layer */
+ 	uint8_t      *fXWeight;                 /* (0155) and how much of the next column, of 256 (smooth) */
++	uint32_t     *fXPacked;                 /* (0182) (fXMap[i] << 16) | fXWeight[i] for branchless 2x horiz mix */
++	int32_t       fCachedDx, fCachedSx, fCachedW;
++	uint32_t      fCachedPx0, fCachedPx1;
++	bool          fCachedSmooth, fXCacheValid;
+ 	uint32_t     *fLine;                    /* (0155) a source line blended between two, for one layer (smooth) */
+ 	bool          fAdaptive, fRefinePending;
+ 	uint8_t      *fAirScratch;   /* fallback: packed source + scaled frame when no flips */
+-	uint8_t      *fAirSnap;      /* packed Air source snapshot (aliases fAirScratch when no flips) */
+-	uint32_t     *fOutRow;       /* L1-cached row buffer for presentThread's scale band */
++	uint8_t      *fAirSnap;      /* packed Air source snapshot (+64 B tail pad) */
++	uint32_t     *fOutRow;       /* L1-cached row buffer for presentThread's scale chunks */
+ 	uint32_t      fAirCopies;
+ 	uint32_t      fPendingV2Fence, fV2BusyRetries, fStatV2Waits, fSnapRaces, fSwapWaitLogged;
+-	/* Parallel bilinear scaling workers (3 helpers + presentThread = 4 Cortex-A77 cores). */
++	/* Work-stealing parallel snapshot + bilinear scaling (3 helpers + presentThread). */
+ 	IOLock       *fWorkerLock;
+ 	uint32_t      fWorkerGen, fWorkerDone;
+-	int           fWorkerCount;
++	volatile uint32_t fJobNextRow;
++	int           fWorkerCount, fJobMode;   /* 1 = parallel civac+snap, 2 = parallel bilinear scale */
++	bool          fJobDoCivac;
+ 	struct { AppleCLCD *fb; int id; } fWorkerArgs[3];
+ 	uint64_t      fJobBase, fJobRow, fJobDst, fJobDstRow;
+ 	int32_t       fJobSx, fJobW, fJobDy, fJobH;
+ 	uint32_t      fJobPx0, fJobPx1, fJobPy0, fJobPy1;
+ 	static void   scaleWorkerEntry(void *arg, wait_result_t result);
+ 	void          scaleWorkerLoop(int id) __attribute__((noreturn));
++	void          snapChunks(uint64_t srcBase, uint64_t srcRow, uint64_t dstBase, uint64_t dstRow,
++	    uint32_t totalH, bool doCivac);
++	void          snapParallel(uint64_t srcBase, uint64_t srcRow, uint64_t dstBase, uint64_t dstRow,
++	    uint32_t totalH, bool doCivac);
+ 	void          scaleBand(uint32_t *lineBuf, uint32_t *outRow, uint64_t base, uint64_t row,
+ 	    uint64_t dst, uint64_t dstRow, int32_t sx, int32_t w, int32_t dy, int32_t h,
+ 	    uint32_t px0, uint32_t px1, uint32_t py0, uint32_t py1);
++	void          scaleChunks(uint32_t *lineBuf, uint32_t *outRow, uint64_t base, uint64_t row,
++	    uint64_t dst, uint64_t dstRow, int32_t sx, int32_t w, int32_t dy, int32_t h,
++	    uint32_t px0, uint32_t px1, uint32_t py1);
+ 	void          presentSmoothParallel(uint64_t base, uint64_t row, uint64_t dst, uint64_t dstRow,
+ 	    int32_t sx, int32_t w, int32_t dy, int32_t h,
+ 	    uint32_t px0, uint32_t px1, uint32_t py0, uint32_t py1);
+@@ -548,7 +561,14 @@
+ 	int smooth = 0;         /* (0157) off by default: see the top of this file */
+ 	PE_parse_boot_argn("sweetfb_smooth", &smooth, sizeof(smooth));
+ 	fXWeight = fFit && smooth ? (uint8_t *)IOMallocData(fWidth) : NULL;
++	fXPacked = fFit && smooth ? (uint32_t *)IOMallocData(fWidth * sizeof(uint32_t)) : NULL;
++	fCachedDx = fCachedSx = fCachedW = 0;
++	fCachedPx0 = fCachedPx1 = 0;
++	fCachedSmooth = fXCacheValid = false;
+ 	fLine = fFit && smooth ? (uint32_t *)IOMallocData((fLogicalW + 4) * sizeof(uint32_t)) : NULL;
++	if (fLine != NULL) {
++		bzero(fLine, (fLogicalW + 4) * sizeof(uint32_t));
++	}
+ 	fSmooth = fXWeight != NULL && fLine != NULL;
+ 	fAdaptive = fSmooth && smooth == 2;
+ 	fRefinePending = false;
+@@ -573,7 +593,9 @@
+ 	fPendingV2Fence = fV2BusyRetries = fStatV2Waits = fSnapRaces = fSwapWaitLogged = 0;
+ 	fWorkerLock = NULL;
+ 	fWorkerGen = fWorkerDone = 0;
+-	fWorkerCount = 0;
++	fJobNextRow = 0;
++	fWorkerCount = fJobMode = 0;
++	fJobDoCivac = false;
+ 	fPhaseAnchor = fPhasePeriod = fPhaseOffset = 0;
+ 	fPhaseLeft = fPhaseRight = fPhaseHits = fPhaseMiss = 0;
+ 	fScaleLock = NULL;
+@@ -584,10 +606,11 @@
+ 	fDarkSince = 0;
+ 	if ((smooth == 3 || smooth == 4) && fSmooth && fPixels && fWidth == 1800 &&
+ 	    fHeight == 2880 && fRowBytes == 7200 && fLogicalW == 1540 && fLogicalH == 2464) {
++		const uint64_t snapBytes = 4ULL * fLogicalW * fLogicalH;
+ 		if (fFlipCount == 3) {
+-			fAirSnap = (uint8_t *)IOMallocData(4ULL * fLogicalW * fLogicalH);
++			fAirSnap = (uint8_t *)IOMallocData(snapBytes + 64);
+ 		} else {
+-			fAirScratch = (uint8_t *)IOMallocData(4ULL * fLogicalW * fLogicalH + (uint64_t)fRowBytes * fHeight);
++			fAirScratch = (uint8_t *)IOMallocData(snapBytes + (uint64_t)fRowBytes * fHeight + 64);
+ 			fAirSnap = fAirScratch;
+ 			if (smooth == 4 && fAirScratch) {
+ 				fScaleLock = IOLockAlloc();
+@@ -604,6 +627,7 @@
+ 			}
+ 		}
+ 		if (fAirSnap != NULL) {
++			bzero(fAirSnap + snapBytes, 64);
+ 			fOutRow = (uint32_t *)IOMallocData(fWidth * sizeof(uint32_t));
+ 			fWorkerLock = IOLockAlloc();
+ 			for (int i = 0; fWorkerLock != NULL && i < 3; i++) {
+@@ -619,7 +643,7 @@
+ 				}
+ 			}
+ 		}
+-		IOLog("SWEET FB: Air %s %s (%d+1 scale threads, flips=%d)\n",
++		IOLog("SWEET FB: Air %s %s (%d+1 work-steal threads, flips=%d)\n",
+ 		    fFlipCount == 3 ? "flip" : "staging", fAirSnap ? "ready" : "unavailable",
+ 		    fWorkerCount, fFlipCount);
+ 	}
+@@ -883,39 +907,47 @@
+ 				only0 = only0 && (!(mask & (1u << l)) || get32(rec, 0x54 + 4 * l) == 0);
+ 			}
+ 			IOLockLock(fLock);
++			settleFlip();
+ 			for (int f = 0; f < 3 && only0 && fScanReady; f++) {
+ 				if (fFlipOwner[f] == SWEET_SCAN_READY && fFlipMark[f] == layer0 && fFlipSeq[f] >= newest) {
+ 					gpuFrame = f;
+ 					newest = fFlipSeq[f];
+ 				}
+ 			}
+-			IOLockUnlock(fLock);
+-			/* the last flip settled first (at most a refresh: 7 ms at 144 Hz) */
+-			uint64_t waited_us = 0;
+-			for (;;) {
+-				IOLockLock(fLock);
+-				settleFlip();
+-				bool settled = fFlipPending < 0;
+-				IOLockUnlock(fLock);
+-				if (settled || waited_us >= 50000) {
+-					break;
+-				}
+-				IODelay(200);
+-				waited_us += 200;
+-			}
+-			if (waited_us != 0) {
+-				fStatFlipWaits++;
+-			}
++			/* (0182) True triple-buffering: pick the 3rd free buffer immediately without
++			 * waiting on fFlipPending, overlapping CPU scaling with hardware VSYNC latch. */
+ 			if (gpuFrame < 0) {
+-				/* the processor copies: into a frame nobody has (marked so while it does) */
+-				IOLockLock(fLock);
+-				for (int f = 0; f < 3 && target < 0 && fFlipPending < 0; f++) {
+-					if (f != fFlipFront && fFlipOwner[f] == SWEET_SCAN_FREE) {
++				for (int f = 0; f < 3 && target < 0; f++) {
++					if (f != fFlipFront && f != fFlipPending && fFlipOwner[f] == SWEET_SCAN_FREE) {
+ 						target = f;
+ 						fFlipOwner[f] = SWEET_SCAN_CPU;
+ 					}
+ 				}
+-				IOLockUnlock(fLock);
++			}
++			IOLockUnlock(fLock);
++			if (gpuFrame < 0 && target < 0) {
++				/* Only when a bridge holds the 3rd buffer: wait for pending flip to settle. */
++				uint64_t waited_us = 0;
++				for (;;) {
++					IOLockLock(fLock);
++					settleFlip();
++					for (int f = 0; f < 3 && target < 0; f++) {
++						if (f != fFlipFront && f != fFlipPending && fFlipOwner[f] == SWEET_SCAN_FREE) {
++							target = f;
++							fFlipOwner[f] = SWEET_SCAN_CPU;
++						}
++					}
++					bool done = target >= 0 || fFlipPending < 0;
++					IOLockUnlock(fLock);
++					if (done || waited_us >= 50000) {
++						break;
++					}
++					IODelay(100);
++					waited_us += 100;
++				}
++				if (waited_us != 0) {
++					fStatFlipWaits++;
++				}
+ 			}
+ 		}
+ 		bool shown;
+@@ -930,28 +962,54 @@
+ 		}
+ 		int flipTo = gpuFrame >= 0 ? gpuFrame : target;
+ 		if (flipTo >= 0) {
+-			IOLockLock(fLock);
+-			if (shown && fFlipPending < 0 && sweet_flip(fFlipPA[flipTo], fFlipStride)) {
+-				fFlipPending = flipTo;
+-				fStatFlips++;
+-				if (gpuFrame >= 0) {
+-					/* older queued frames (swaps that were never shown) given back */
+-					for (int f = 0; f < 3; f++) {
+-						if (f != flipTo && fFlipOwner[f] == SWEET_SCAN_READY && fFlipSeq[f] < fFlipSeq[flipTo]) {
+-							fFlipOwner[f] = SWEET_SCAN_FREE;
++			if (shown) {
++				/* Settle any earlier flip only right before submitting the new one. */
++				uint64_t waited_us = 0;
++				for (;;) {
++					IOLockLock(fLock);
++					settleFlip();
++					if (fFlipPending < 0) {
++						if (sweet_flip(fFlipPA[flipTo], fFlipStride)) {
++							fFlipPending = flipTo;
++							fStatFlips++;
++							if (gpuFrame >= 0) {
++								for (int f = 0; f < 3; f++) {
++									if (f != flipTo && fFlipOwner[f] == SWEET_SCAN_READY &&
++									    fFlipSeq[f] < fFlipSeq[flipTo]) {
++										fFlipOwner[f] = SWEET_SCAN_FREE;
++									}
++								}
++								fStatGPU++;
++							}
++						}
++						fFlipOwner[flipTo] = SWEET_SCAN_FREE;
++						IOLockUnlock(fLock);
++						break;
++					}
++					IOLockUnlock(fLock);
++					if (waited_us >= 50000) {
++						IOLockLock(fLock);
++						if (gpuFrame < 0) {
++							fFlipOwner[flipTo] = SWEET_SCAN_FREE;
+ 						}
++						IOLockUnlock(fLock);
++						break;
+ 					}
+-					fStatGPU++;
++					IODelay(100);
++					waited_us += 100;
++				}
++				if (waited_us != 0) {
++					fStatFlipWaits++;
+ 				}
+-				fFlipOwner[flipTo] = SWEET_SCAN_FREE;
+ 			} else if (gpuFrame < 0) {
+-				fFlipOwner[flipTo] = SWEET_SCAN_FREE;  /* (a queued frame stays queued: tried again) */
++				IOLockLock(fLock);
++				fFlipOwner[flipTo] = SWEET_SCAN_FREE;
++				IOLockUnlock(fLock);
+ 			}
+-			IOLockUnlock(fLock);
+ 		}
+ 		uint64_t spent = mach_absolute_time() - began;
+ 		if (!shown) {
+-			IODelay(500);   /* (xnu 0153; XNU blocks the thread, not spins, for this long) the GPU's frame looked at again after 0.5 ms (was 2: a late frame missed its vsync) */
++			IODelay(200);   /* (0182) tighter GPU fence retry (was 500 us) */
+ 		}
+ 		IOLockLock(fLock);
+ 		if (shown) {
+@@ -1142,8 +1200,12 @@
+ void
+ AppleCLCD::scaleWorkerLoop(int id)
+ {
++	(void)id;
+ 	uint32_t *lineBuf = (uint32_t *)IOMallocData((fLogicalW + 4) * sizeof(uint32_t));
+ 	uint32_t *outRow = (uint32_t *)IOMallocData(fWidth * sizeof(uint32_t));
++	if (lineBuf != NULL) {
++		bzero(lineBuf, (fLogicalW + 4) * sizeof(uint32_t));
++	}
+ 	uint32_t seen = 0;
+ 
+ 	IOLockLock(fWorkerLock);
+@@ -1152,18 +1214,17 @@
+ 			IOLockSleep(fWorkerLock, &fWorkerGen, THREAD_UNINT);
+ 		}
+ 		seen = fWorkerGen;
++		int mode = fJobMode;
++		bool doCivac = fJobDoCivac;
+ 		uint64_t base = fJobBase, row = fJobRow, dst = fJobDst, dstRow = fJobDstRow;
+ 		int32_t sx = fJobSx, w = fJobW, dy = fJobDy, h = fJobH;
+-		uint32_t px0 = fJobPx0, px1 = fJobPx1, py0 = fJobPy0, py1 = fJobPy1;
+-		int parts = fWorkerCount + 1;
++		uint32_t px0 = fJobPx0, px1 = fJobPx1, py1 = fJobPy1;
+ 		IOLockUnlock(fWorkerLock);
+ 
+-		uint32_t total = py1 > py0 ? py1 - py0 : 0;
+-		uint32_t band = (uint32_t)(id + 1);
+-		uint32_t y0 = py0 + total * band / (uint32_t)parts;
+-		uint32_t y1 = py0 + total * (band + 1) / (uint32_t)parts;
+-		if (lineBuf != NULL && y0 < y1) {
+-			scaleBand(lineBuf, outRow, base, row, dst, dstRow, sx, w, dy, h, px0, px1, y0, y1);
++		if (mode == 1) {
++			snapChunks(base, row, dst, dstRow, py1, doCivac);
++		} else if (mode == 2 && lineBuf != NULL) {
++			scaleChunks(lineBuf, outRow, base, row, dst, dstRow, sx, w, dy, h, px0, px1, py1);
+ 		}
+ 
+ 		IOLockLock(fWorkerLock);
+@@ -1174,6 +1235,69 @@
+ }
+ 
+ void
++AppleCLCD::snapChunks(uint64_t srcBase, uint64_t srcRow, uint64_t dstBase, uint64_t dstRow,
++    uint32_t totalH, bool doCivac)
++{
++	for (;;) {
++		uint32_t y0 = __atomic_fetch_add(&fJobNextRow, 64u, __ATOMIC_RELAXED);
++		if (y0 >= totalH) {
++			break;
++		}
++		uint32_t y1 = y0 + 64u;
++		if (y1 > totalH) {
++			y1 = totalH;
++		}
++		if (doCivac) {
++			uint64_t chunkBytes = (y1 == totalH)
++			    ? ((uint64_t)(y1 - y0 - 1) * srcRow + dstRow)
++			    : ((uint64_t)(y1 - y0) * srcRow);
++			sweet_gpu_to_memory((void *)(srcBase + (uint64_t)y0 * srcRow), chunkBytes);
++		}
++		for (uint32_t y = y0; y < y1; ++y) {
++			memcpy((void *)(dstBase + (uint64_t)y * dstRow),
++			    (const void *)(srcBase + (uint64_t)y * srcRow), (size_t)dstRow);
++		}
++	}
++}
++
++void
++AppleCLCD::snapParallel(uint64_t srcBase, uint64_t srcRow, uint64_t dstBase, uint64_t dstRow,
++    uint32_t totalH, bool doCivac)
++{
++	if (fWorkerLock == NULL || fWorkerCount <= 0 || (srcBase & 63u) != 0 || (srcRow & 63u) != 0) {
++		if (doCivac) {
++			sweet_gpu_to_memory((void *)srcBase, (uint64_t)(totalH - 1) * srcRow + dstRow);
++		}
++		for (uint32_t y = 0; y < totalH; ++y) {
++			memcpy((void *)(dstBase + (uint64_t)y * dstRow),
++			    (const void *)(srcBase + (uint64_t)y * srcRow), (size_t)dstRow);
++		}
++		return;
++	}
++	IOLockLock(fWorkerLock);
++	fJobMode = 1;
++	fJobDoCivac = doCivac;
++	fJobBase = srcBase;
++	fJobRow = srcRow;
++	fJobDst = dstBase;
++	fJobDstRow = dstRow;
++	fJobPy1 = totalH;
++	fJobNextRow = 0;
++	fWorkerDone = 0;
++	++fWorkerGen;
++	IOLockWakeup(fWorkerLock, &fWorkerGen, false);
++	IOLockUnlock(fWorkerLock);
++
++	snapChunks(srcBase, srcRow, dstBase, dstRow, totalH, doCivac);
++
++	IOLockLock(fWorkerLock);
++	while (fWorkerDone < (uint32_t)fWorkerCount) {
++		IOLockSleep(fWorkerLock, &fWorkerDone, THREAD_UNINT);
++	}
++	IOLockUnlock(fWorkerLock);
++}
++
++void
+ AppleCLCD::scaleBand(uint32_t *lineBuf, uint32_t *outRow, uint64_t base, uint64_t row,
+     uint64_t dst, uint64_t dstRow, int32_t sx, int32_t w, int32_t dy, int32_t h,
+     uint32_t px0, uint32_t px1, uint32_t py0, uint32_t py1)
+@@ -1186,6 +1310,9 @@
+ 	if (c1 > (uint32_t)(sx + w - 1)) {
+ 		c1 = (uint32_t)(sx + w - 1);
+ 	}
++	bool fastPacked = fXPacked != NULL && outRow != NULL && px0 == 0 &&
++	    fAirSnap != NULL && base == (uintptr_t)fAirSnap && (uint32_t)(sx + w) <= fLogicalW;
++	const uint32_t *xpacked = fXPacked;
+ 	for (uint32_t py = py0; py < py1; py++) {
+ 		int32_t at = ((int32_t)py - fFitBand) * fFitDen;
+ 		int32_t ys = at / fFitNum - dy;
+@@ -1211,7 +1338,26 @@
+ 			}
+ 			line = lineBuf;
+ 		}
+-		if (outRow != NULL) {
++		if (fastPacked) {
++			uint32_t i = 0;
++			for (; i + 1 < n; i += 2) {
++				uint32_t k0 = xpacked[i], k1 = xpacked[i + 1];
++				uint64_t pr0, pr1;
++				memcpy(&pr0, line + (k0 >> 16), 8);
++				memcpy(&pr1, line + (k1 >> 16), 8);
++				uint32_t o0 = sweet_mix((uint32_t)pr0, (uint32_t)(pr0 >> 32), k0 & 0xffu);
++				uint32_t o1 = sweet_mix((uint32_t)pr1, (uint32_t)(pr1 >> 32), k1 & 0xffu);
++				uint64_t out2 = (uint64_t)o0 | ((uint64_t)o1 << 32);
++				memcpy(outRow + i, &out2, 8);
++			}
++			if (i < n) {
++				uint32_t k0 = xpacked[i];
++				uint64_t pr0;
++				memcpy(&pr0, line + (k0 >> 16), 8);
++				outRow[i] = sweet_mix((uint32_t)pr0, (uint32_t)(pr0 >> 32), k0 & 0xffu);
++			}
++			memcpy((void *)(dst + (uint64_t)py * dstRow), outRow, (size_t)n * 4);
++		} else if (outRow != NULL) {
+ 			for (uint32_t i = 0; i < n; i++) {
+ 				uint32_t x = fXMap[i], wx = fXWeight[i];
+ 				outRow[i] = wx == 0 ? line[x] : sweet_mix(line[x], line[x + 1], wx);
+@@ -1225,6 +1371,24 @@
+ 			}
+ 		}
+ 	}
++}
++
++void
++AppleCLCD::scaleChunks(uint32_t *lineBuf, uint32_t *outRow, uint64_t base, uint64_t row,
++    uint64_t dst, uint64_t dstRow, int32_t sx, int32_t w, int32_t dy, int32_t h,
++    uint32_t px0, uint32_t px1, uint32_t py1)
++{
++	for (;;) {
++		uint32_t y0 = __atomic_fetch_add(&fJobNextRow, 32u, __ATOMIC_RELAXED);
++		if (y0 >= py1) {
++			break;
++		}
++		uint32_t y1 = y0 + 32u;
++		if (y1 > py1) {
++			y1 = py1;
++		}
++		scaleBand(lineBuf, outRow, base, row, dst, dstRow, sx, w, dy, h, px0, px1, y0, y1);
++	}
+ 	__asm__ volatile("dsb sy" ::: "memory");
+ }
+ 
+@@ -1235,13 +1399,11 @@
+ {
+ 	if (fWorkerLock == NULL || fWorkerCount <= 0 || py1 <= py0 + 64) {
+ 		scaleBand(fLine, fOutRow, base, row, dst, dstRow, sx, w, dy, h, px0, px1, py0, py1);
++		__asm__ volatile("dsb sy" ::: "memory");
+ 		return;
+ 	}
+-	uint32_t total = py1 - py0;
+-	int parts = fWorkerCount + 1;
+-	uint32_t y1 = py0 + total / (uint32_t)parts;
+-
+ 	IOLockLock(fWorkerLock);
++	fJobMode = 2;
+ 	fJobBase = base;
+ 	fJobRow = row;
+ 	fJobDst = dst;
+@@ -1254,12 +1416,13 @@
+ 	fJobPx1 = px1;
+ 	fJobPy0 = py0;
+ 	fJobPy1 = py1;
++	fJobNextRow = py0;
+ 	fWorkerDone = 0;
+ 	++fWorkerGen;
+ 	IOLockWakeup(fWorkerLock, &fWorkerGen, false);
+ 	IOLockUnlock(fWorkerLock);
+ 
+-	scaleBand(fLine, fOutRow, base, row, dst, dstRow, sx, w, dy, h, px0, px1, py0, y1);
++	scaleChunks(fLine, fOutRow, base, row, dst, dstRow, sx, w, dy, h, px0, px1, py1);
+ 
+ 	IOLockLock(fWorkerLock);
+ 	while (fWorkerDone < (uint32_t)fWorkerCount) {
+@@ -1274,6 +1437,7 @@
+     uint32_t px0, uint32_t px1, uint32_t py0, uint32_t py1)
+ {
+ 	scaleBand(fLine, fOutRow, base, row, fDraw, fDrawRow, sx, w, dy, h, px0, px1, py0, py1);
++	__asm__ volatile("dsb sy" ::: "memory");
+ }
+ 
+ void
+@@ -1476,7 +1640,7 @@
+ 	uint32_t mask = get32(rec, 0x104);
+ 
+ 	if (v2Fence != 0 && !sweet_gpu_v2_fence_ready(v2Fence)) {
+-		if (++fV2BusyRetries < 200) {
++		if (++fV2BusyRetries < 500) {
+ 			fStatV2Waits++;
+ 			return false;
+ 		}
+@@ -1596,19 +1760,30 @@
+ 				uint32_t py1 = qy1 > (int32_t)fFitEnd ? fFitEnd : qy1 < 0 ? 0 : (uint32_t)qy1;
+ 
+ 				px1 = px1 > fWidth ? fWidth : px1;
+-				for (uint32_t px = px0; px < px1; px++) {
+-					int32_t xs = (int32_t)(px * fFitDen / fFitNum) - dx;
+-					fXMap[px - px0] = (uint32_t)(sx + (xs < 0 ? 0 : xs >= w ? w - 1 : xs));
+-					if (smooth) {
+-						/* (0155) Fraction of the next column in units of 1/fFitNum */
+-						uint32_t fraction = px * fFitDen % fFitNum;
+-						fXWeight[px - px0] = xs < 0 || xs + 1 >= w ? 0 :
+-						    (uint8_t)(fraction * 256 / fFitNum);
++				if (!fXCacheValid || dx != fCachedDx || sx != fCachedSx || w != fCachedW ||
++				    px0 != fCachedPx0 || px1 != fCachedPx1 || smooth != fCachedSmooth) {
++					for (uint32_t px = px0; px < px1; px++) {
++						int32_t xs = (int32_t)(px * fFitDen / fFitNum) - dx;
++						uint32_t col = (uint32_t)(sx + (xs < 0 ? 0 : xs >= w ? w - 1 : xs));
++						fXMap[px - px0] = col;
++						if (smooth) {
++							/* (0155) Fraction of the next column in units of 1/fFitNum */
++							uint32_t fraction = px * fFitDen % fFitNum;
++							uint8_t wt = xs < 0 || xs + 1 >= w ? 0 :
++							    (uint8_t)(fraction * 256 / fFitNum);
++							fXWeight[px - px0] = wt;
++							if (fXPacked != NULL) {
++								fXPacked[px - px0] = (col << 16) | wt;
++							}
++						}
+ 					}
++					fCachedDx = dx; fCachedSx = sx; fCachedW = w;
++					fCachedPx0 = px0; fCachedPx1 = px1;
++					fCachedSmooth = smooth; fXCacheValid = true;
+ 				}
+ 				if (smooth && (uint32_t)(sx + w) <= fLogicalW + 2) {
+-					/* Snapshot a single full-screen BGRA layer after GPU fence + cache invalidate,
+-					 * then scale across 4 cores directly into the off-screen flip buffer (or fallback). */
++					/* Parallel civac + snapshot after GPU fence, then work-stealing 4-core
++					 * bilinear scale directly into the off-screen triple-buffered flip frame. */
+ 					if (fAirSnap && mask == (1u << layer) && !sx && !sy && !dx && !dy &&
+ 					    (uint32_t)w == fLogicalW && (uint32_t)h == fLogicalH && !px0 && !py0 &&
+ 					    px1 == fWidth && py1 == fHeight && row >= fLogicalW * 4 &&
+@@ -1616,19 +1791,12 @@
+ 					    start <= s->memory->getLength() &&
+ 					    (uint64_t)(fLogicalH - 1) * row + fLogicalW * 4 <= s->memory->getLength() - start) {
+ 						const uint32_t packed = fLogicalW * 4;
+-						const uint64_t spanBytes = (uint64_t)(fLogicalH - 1) * row + packed;
+ 						const uint64_t t0 = mach_absolute_time();
+ 						if (!sweet_touch_boost_active()) {
+ 							sweet_cpufreq_boost(50);
+ 						}
+-						if (v2Fence != 0) {
+-							sweet_gpu_to_memory((void *)(src + start), spanBytes);
+-						}
+-						const uint64_t tCivac = mach_absolute_time();
+ 						uint32_t fenceBefore = sweet_gpu_v2_task_fence(producer);
+-						for (uint32_t y = 0; y < fLogicalH; ++y) {
+-							memcpy(fAirSnap + y * packed, (const void *)(src + start + (uint64_t)y * row), packed);
+-						}
++						snapParallel(src + start, row, (uintptr_t)fAirSnap, packed, fLogicalH, v2Fence != 0);
+ 						uint32_t fenceAfter = sweet_gpu_v2_task_fence(producer);
+ 						if (fenceBefore != fenceAfter) {
+ 							++fSnapRaces;
+@@ -1639,12 +1807,11 @@
+ 							    0, w, 0, h, 0, px1, 0, py1);
+ 							const uint64_t t2 = mach_absolute_time();
+ 							if ((fAirCopies++ % 60) == 0) {
+-								uint64_t civNs, snapNs, scaleNs;
+-								absolutetime_to_nanoseconds(tCivac - t0, &civNs);
+-								absolutetime_to_nanoseconds(t1 - tCivac, &snapNs);
++								uint64_t snapNs, scaleNs;
++								absolutetime_to_nanoseconds(t1 - t0, &snapNs);
+ 								absolutetime_to_nanoseconds(t2 - t1, &scaleNs);
+-								IOLog("SWEET FB: Air flip %u civac %llu snap %llu scale %llu us races %u v2waits %u\n",
+-								    fAirCopies, civNs / 1000ULL, snapNs / 1000ULL, scaleNs / 1000ULL,
++								IOLog("SWEET FB: Air flip %u civac 0 snap %llu scale %llu us races %u v2waits %u\n",
++								    fAirCopies, snapNs / 1000ULL, scaleNs / 1000ULL,
+ 								    fSnapRaces, fStatV2Waits);
+ 							}
+ 						} else {
