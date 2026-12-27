@@ -44,6 +44,7 @@ cmd_build() {
       air-ca-smooth) smooth=1; kernel_dir=adaptive; ca_profile=ca ;;
       air-stage)     smooth=3; kernel_dir=stage; ca_profile=ca ;;
       air-phase|air-audio) smooth=4; kernel_dir=phase; ca_profile=ca ;;
+      air-flip)            smooth=4; kernel_dir=flip; ca_profile=ca ;;
       air-touch|air-quiet|air-native) smooth=4; kernel_dir=touch; ca_profile=ca ;;
       air-batch|air-net) smooth=4; kernel_dir=batch; ca_profile=ca ;;
       air-sync)      smooth=4; kernel_dir=scale; ca_profile=ca ;;
@@ -60,6 +61,7 @@ cmd_build() {
       case "$kernel_dir" in
         stage) marker='Air staged' ;;
         phase) marker='Air phase hits' ;;
+        flip)  marker='pipa self-test PASSED' ;;
         touch) marker='SWEET HID: Air edge' ;;
         batch) marker='Air crossed' ;;
         scale) marker='Air GPU handoff' ;;
@@ -102,10 +104,13 @@ cmd_build() {
       CMDLINE="${CMDLINE/ sweetnull=backboardd,SpringBoard/}"
       [[ "$CMDLINE" == *" sweetlog=0 "* && "$CMDLINE" != *"net_trace="* ]] || return 1
     fi
-    if [[ "$profile" == air-phase || "$profile" == air-audio ]]; then
+    if [[ "$profile" == air-phase || "$profile" == air-audio || "$profile" == air-flip ]]; then
       # No packet trace or digitizer coordinates. Retain driver counters.
       CMDLINE="${CMDLINE/ sweetnull=backboardd,SpringBoard/}"
       CMDLINE+=" air_edge=30 air_phase=7200"
+      if [[ "$profile" == air-flip ]]; then
+        CMDLINE+=" pipa_flip=1"
+      fi
       [[ "$CMDLINE" != *"net_trace="* && "$CMDLINE" != *"sweettouch_debug=1"* ]] || return 1
     fi
     if [[ "$profile" == air-audio ]]; then
@@ -154,7 +159,7 @@ cmd_boot() {
   : "${SERIAL:?Set PIPA_SERIAL}"
   local image="$IMG"
   case "${1:-}" in
-    air|air-smooth|air-adaptive|air-gpu|air-metal|air-ca|air-stage|air-ca-smooth|air-scale|air-sync|air-batch|air-net|air-touch|air-quiet|air-native|air-phase|air-audio|ipad-test) image="shim/out/pipa-ipad67-$1.img" ;;
+    air|air-smooth|air-adaptive|air-gpu|air-metal|air-ca|air-stage|air-ca-smooth|air-scale|air-sync|air-batch|air-net|air-touch|air-quiet|air-native|air-phase|air-audio|air-flip|ipad-test) image="shim/out/pipa-ipad67-$1.img" ;;
     ipad) image=shim/out/pipa-ipad67.img ;;
     "") ;;
     *) echo "Unknown boot profile: $1" >&2; return 1 ;;
@@ -188,7 +193,7 @@ cmd_log() (
   echo "=== DISPLAY ==="
   grep -aE "SWEET FLIP:|SWEET FB: (AppleCLCD|GPU scaling)" "$log" || true
   grep -aF "reached the panel" "$log" | tail -n 6 || true
-  grep -aE "PIPA CA: scale|SWEET FB: Air (staging|GPU|staged)" "$log" | tail -n 14 || true
+  grep -aE "PIPA CA: scale|SWEET FB: Air (staging|GPU|staged|flip)" "$log" | tail -n 14 || true
   echo "=== TOUCH ==="; grep -ai "SWEET TOUCH" "$log" | tail -n 12 || true
   echo "=== WIFI ===";  grep -ai "SWEET WIFI"  "$log" | tail -n 12 || true
   echo "=== BT ===";    grep -ai "SWEET BT"    "$log" | tail -n 6  || true
@@ -245,11 +250,11 @@ cmd_watch_xnu() {
 
 case "${1:-}" in
   build) cmd_build ;;
-  build-air|build-air-smooth|build-air-adaptive|build-air-gpu|build-air-metal|build-air-ca|build-air-stage|build-air-ca-smooth|build-air-scale|build-air-sync|build-air-batch|build-air-net|build-air-touch|build-air-quiet|build-air-native|build-air-phase|build-air-audio|build-ipad-test) cmd_build "${1#build-}" ;;
+  build-air|build-air-smooth|build-air-adaptive|build-air-gpu|build-air-metal|build-air-ca|build-air-stage|build-air-ca-smooth|build-air-scale|build-air-sync|build-air-batch|build-air-net|build-air-touch|build-air-quiet|build-air-native|build-air-phase|build-air-audio|build-air-flip|build-ipad-test) cmd_build "${1#build-}" ;;
   boot)  cmd_boot "${2:-}" ;;
   log)   cmd_log ;;
   all)   cmd_build && cmd_boot ;;
   cycle) cmd_cycle ;;
   watch-xnu) cmd_watch_xnu ;;
-  *) echo "Usage: $0 {build|build-air|build-air-smooth|build-air-adaptive|build-air-gpu|build-air-metal|build-air-ca|build-air-stage|build-air-ca-smooth|build-air-scale|build-air-sync|build-air-batch|build-air-net|build-air-touch|build-air-quiet|build-air-native|build-air-phase|build-air-audio|build-ipad-test|boot [ipad|air|air-smooth|air-adaptive|air-gpu|air-metal|air-ca|air-stage|air-ca-smooth|air-scale|air-sync|air-batch|air-net|air-touch|air-quiet|air-native|air-phase|air-audio|ipad-test]|log|all|cycle|watch-xnu}"; exit 1 ;;
+  *) echo "Usage: $0 {build|build-air|build-air-smooth|build-air-adaptive|build-air-gpu|build-air-metal|build-air-ca|build-air-stage|build-air-ca-smooth|build-air-scale|build-air-sync|build-air-batch|build-air-net|build-air-touch|build-air-quiet|build-air-native|build-air-phase|build-air-audio|build-air-flip|build-ipad-test|boot [ipad|air|air-smooth|air-adaptive|air-gpu|air-metal|air-ca|air-stage|air-ca-smooth|air-scale|air-sync|air-batch|air-net|air-touch|air-quiet|air-native|air-phase|air-audio|air-flip|ipad-test]|log|all|cycle|watch-xnu}"; exit 1 ;;
 esac

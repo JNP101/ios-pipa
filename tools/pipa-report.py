@@ -96,6 +96,21 @@ def report(path):
     if times:
         print("Median sampled ms snapshot={:.2f} scale={:.2f} panel={:.2f}".format(
             *(median(map(int, column))/1000 for column in zip(*times))))
+    fliptimes = re.findall(r"Air flip \d+ civac (\d+) snap (\d+) scale (\d+) us races (\d+) v2waits (\d+)", log)
+    if fliptimes:
+        print("Air flip median ms civac={:.2f} snap={:.2f} scale={:.2f} races={} v2waits={}".format(
+            median(int(x[0]) for x in fliptimes)/1000,
+            median(int(x[1]) for x in fliptimes)/1000,
+            median(int(x[2]) for x in fliptimes)/1000,
+            fliptimes[-1][3], fliptimes[-1][4]))
+    flips = re.findall(r"SWEET FB: (\d+) page flips", log)
+    if flips:
+        print(f"Hardware page flips total={sum(map(int, flips))} windows={len(flips)}")
+    for line in re.findall(r"^SWEET FLIP: .*$", log, re.M):
+        print(line)
+    sw = re.findall(r"^SWEET FB: SwapWait #\d+ .*$", log, re.M)
+    if sw:
+        print(f"SwapWait samples={len(sw)} first={sw[0]}")
     phase = re.findall(r"Air phase hits (\d+) miss (\d+)", log)
     if phase:
         print("Late-refresh scheduled copies={} missed={} (counter crossings expected)".format(*phase[-1]))
