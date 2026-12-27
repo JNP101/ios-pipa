@@ -1,0 +1,272 @@
+--- a/bsd/dev/sweet_bt.c
++++ b/bsd/dev/sweet_bt.c
+@@ -912,6 +912,54 @@
+ 	return ENOPROTOOPT;
+ }
+ 
++/* AVDTP observability for one classic link. Track just the L2CAP
++ * negotiation and media packet counts. Never log addresses or audio. */
++struct pipa_avdtp {
++	unsigned handle, identifier, source, pending_out, signal, media, packets;
++};
++
++static void
++pipa_audio_acl(struct pipa_avdtp *a, const uint8_t *p, unsigned n, bool out)
++{
++	if (n < 9 || p[0] != 2 || (p[2] & 0x30) == 0x10 || bt_le16(p + 3) != n - 5 ||
++	    bt_le16(p + 5) < n - 9) return;
++	unsigned handle = bt_le16(p + 1) & 0xfff, cid = bt_le16(p + 7);
++	if (cid == 1 && n >= 17 && bt_le16(p + 11) <= n - 13) {
++		if (p[9] == 2 && bt_le16(p + 11) == 4 && bt_le16(p + 13) == 0x19) {
++			if (a->handle != handle) memset(a, 0, sizeof(*a));
++			a->handle = handle;
++			a->pending_out = out;
++			a->identifier = p[10];
++			a->source = bt_le16(p + 15);
++			printf("SWEET BT: AVDTP request outbound %u\n", (unsigned)out);
++		} else if (p[9] == 3 && n >= 21 && bt_le16(p + 11) == 8 && a->handle == handle &&
++		    a->identifier && p[10] == a->identifier && a->pending_out != (unsigned)out &&
++		    bt_le16(p + 15) == a->source) {
++			unsigned result = bt_le16(p + 17);
++			printf("SWEET BT: AVDTP response %u\n", result);
++			if (result != 1) a->identifier = 0;
++			if (!result) {
++				unsigned remote = out ? a->source : bt_le16(p + 13);
++				if (!a->signal) a->signal = remote;
++				else if (remote != a->signal) {
++					a->media = remote;
++					a->packets = 0;
++				}
++			}
++		}
++		return;
++	}
++	if (!out || handle != a->handle || cid < 0x40) return;
++	if (cid == a->signal && n >= 11 && (p[9] & 0xf) == 0) {
++		unsigned cmd = p[10] & 0x3f;
++		if (cmd == 3 || cmd == 6 || cmd == 7 || cmd == 8 || cmd == 9)
++			printf("SWEET BT: AVDTP command %u\n", cmd);
++	}
++	if (cid == a->media && n >= 21 && (p[9] >> 6) == 2 &&
++	    (++a->packets == 1 || a->packets % 128 == 0))
++		printf("SWEET BT: AVDTP media packets %u\n", a->packets);
++}
++
+ static void bt_control_worker(void *unused, wait_result_t result) __attribute__((noreturn));
+ 
+ static void
+@@ -919,6 +967,7 @@
+ {
+ 	static struct sweet_bt_h4 tx;
+ 	static uint8_t receive[SWEET_BT_H4_MAX];
++	struct pipa_avdtp audio = { 0 };
+ 	unsigned acl_tx = 0, acl_rx = 0;
+ 	unsigned receive_length = 0, commands = 0, answered = 0;
+ 	uint32_t generation = 0;
+@@ -938,6 +987,7 @@
+ 			memset(&tx, 0, sizeof(tx));
+ 			receive_length = 0;
+ 			commands = answered = 0;
++			memset(&audio, 0, sizeof(audio));
+ 		}
+ 		while (unit && !fault && !tx.complete && bt_tx_head != bt_tx_tail) {
+ 			uint8_t byte = bt_tx_queue[bt_tx_tail++ & (BT_TX_QUEUE - 1)];
+@@ -983,6 +1033,7 @@
+ 					printf("SWEET BT: iOS: HCI %#x (%u bytes)\n", bt_le16(tx.bytes + 1), tx.used);
+ 				}
+ 				error = bt_uart_tx(bt_control_uart, tx.bytes, tx.used);
++				if (!error) pipa_audio_acl(&audio, tx.bytes, tx.used, true);
+ 				if (!error && tx.bytes[0] == 2 && (++acl_tx == 1 || !(acl_tx % 512)))
+ 					printf("SWEET BT: ACL packets tx %u rx %u\n", acl_tx, acl_rx);
+ 				memset(&tx, 0, sizeof(tx));
+@@ -994,12 +1045,15 @@
+ 			if (state < 0) {
+ 				error = -state;
+ 			}
++			if (state > 0) pipa_audio_acl(&audio, receive, receive_length, false);
+ 			if (state > 0 && receive_length >= 5 && receive[0] == 2 &&
+ 			    (++acl_rx == 1 || !(acl_rx % 512)))
+ 				printf("SWEET BT: ACL packets tx %u rx %u\n", acl_tx, acl_rx);
+ 			if (state > 0 && receive_length >= 7 && receive[0] == 4) {
+ 				if (receive[1] == 3 && receive_length >= 14)
+ 					printf("SWEET BT: classic status %u type %u\n", receive[3], receive[12]);
++				if (receive[1] == 5 && audio.handle == (bt_le16(receive + 4) & 0xfff))
++					memset(&audio, 0, sizeof(audio));
+ 				if (receive[1] == 5)
+ 					printf("SWEET BT: disconnect reason %u tx %u rx %u\n", receive[6], acl_tx, acl_rx);
+ 				if (receive[1] == 0x3e && (receive[3] == 1 || receive[3] == 10))
+--- a/bsd/dev/sweet_touch.c
++++ b/bsd/dev/sweet_touch.c
+@@ -211,7 +211,6 @@
+ 	vm_offset_t gcc;
+ 	bool started;
+ 	bool debug;
+-	bool dumped;                     /* first non-empty report logged */
+ 	uint32_t se_pa;
+ 	uint32_t evbuf;
+ 	unsigned stage;
+@@ -791,8 +790,7 @@
+ 	if (!any && !st.active)
+ 		return;
+ 
+-	if (any && (st.debug || !st.dumped)) {
+-		st.dumped = true;
++	if (any && st.debug) {
+ 		printf("SWEET TOUCH: raw");
+ 		for (size_t i = 0; i < (len < 24 ? len : 24); ++i)
+ 			printf(" %02x", r[i]);
+@@ -928,7 +926,6 @@
+ 			goto stop;
+ 		}
+ 	}
+-	st.dumped = false;
+ 
+ 	/*
+ 	 * The chip says "new report" with a short rising pulse on its IRQ line (DT 0x2001).
+--- a/iokit/Kernel/arm/SweetBattery.cpp
++++ b/iokit/Kernel/arm/SweetBattery.cpp
+@@ -123,12 +123,18 @@
+ 	putNumber("AppleRawMaxCapacity", design);
+ 	putNumber("DesignCapacity", design);
+ 	putNumber("InstantAmperage", (UInt32)ma);
+-	/* iOS battery convention: centidegrees C; fixed 25 C, NOT measured. */
+-	putNumber("Temperature", 2500);
++	/* PM8150B Gen4 reports whole degrees C at FG base + 0x288.
++	 * Cross-checked against the pipa qcom-fg power supply. Keep the
++	 * existing estimated fallback on missing or invalid samples. */
++	uint16_t temp = 0;
++	bool haveTemp = fPipa && measured && readWord(0x4288, &temp) && temp <= 100;
++	putNumber("Temperature", haveTemp ? (UInt32)temp * 100u : 2500u);
++	if (fPipa && measured)
++		IOLog("SWEET BATTERY: Gen4 temperature %u C valid %u\n", (unsigned)temp, (unsigned)haveTemp);
+ 	putBool("SweetBatteryHardwareSampleValid", measured);
+ 	putBool("SweetBatteryCurrentValid", currentValid);
+ 	putBool("SweetBatterySOCEstimated", measured && !fPipa);
+-	putBool("SweetBatteryTemperatureEstimated", true);
++	putBool("SweetBatteryTemperatureEstimated", !haveTemp);
+ 	putBool("SweetBatteryFallback", !measured);
+ 	putNumber("SweetBatteryPercent", percent);
+ 
+@@ -286,7 +292,7 @@
+ 	SweetBattery *self = OSDynamicCast(SweetBattery, owner);
+ 	if (self && self->fRunning) {
+ 		self->poll();
+-		sender->setTimeoutMS(30000);
++		sender->setTimeoutMS(self->fPipa ? 5000 : 30000);
+ 	}
+ }
+ 
+@@ -308,7 +314,7 @@
+ 		if (fLoop && fTimer && fLoop->addEventSource(fTimer) == kIOReturnSuccess) {
+ 			fTimerAdded = true;
+ 			fRunning = true;
+-			fTimer->setTimeoutMS(30000);
++			fTimer->setTimeoutMS(fPipa ? 5000 : 30000);
+ 		} else {
+ 			fReal = false;
+ 			poll();
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -265,6 +265,8 @@
+ 	bool fScaleRequested, fScaleTaken, fScaleDone, fScaleWaiting;
+ 	uint32_t fScaleTicket, fGpuCopies, fGpuMisses, fSyncs, fLate, fCrossed;
+ 	uint64_t fDarkSince;
++	uint64_t fPhaseAnchor, fPhasePeriod, fPhaseOffset;
++	uint32_t fPhaseLeft, fPhaseRight, fPhaseHits, fPhaseMiss;
+ 	volatile uint32_t *fPipaIntf;
+ 	bool scaleAir(void);
+ 	IOReturn scaleExchange(uint32_t op, IOExternalMethodArguments *args, task_t task);
+@@ -545,6 +547,8 @@
+ 	 * without hardware flips needs this normal, non-DMA scratch memory. */
+ 	fAirScratch = NULL;
+ 	fAirCopies = 0;
++	fPhaseAnchor = fPhasePeriod = fPhaseOffset = 0;
++	fPhaseLeft = fPhaseRight = fPhaseHits = fPhaseMiss = 0;
+ 	fScaleLock = NULL;
+ 	fPipaIntf = NULL;
+ 	fScaleProducer = fScalePending = TASK_NULL;
+@@ -556,6 +560,13 @@
+ 		fAirScratch = (uint8_t *)IOMallocData(4ULL * fLogicalW * fLogicalH + (uint64_t)fRowBytes * fHeight);
+ 		if (smooth == 4 && fAirScratch) {
+ 			fScaleLock = IOLockAlloc();
++			int phase = 0;
++			if (fScaleLock && PE_parse_boot_argn("air_phase", &phase, sizeof(phase)) &&
++			    phase >= 6000 && phase <= 7600) {
++				nanoseconds_to_absolutetime(1000000000ULL / 120, &fPhasePeriod);
++				nanoseconds_to_absolutetime((uint64_t)phase * 1000, &fPhaseOffset);
++				IOLog("SWEET FB: Air phase %d us\n", phase);
++			}
+ 			/* Same read-only INTF1/2 counters as sweet_fb_probe. */
+ 			fPipaIntf = (volatile uint32_t *)ml_io_map(0x0ae6b800, 0x1000);
+ 			IOLog("SWEET FB: Air GPU handoff %d dual counters %d\n", fScaleLock != NULL, fPipaIntf != NULL);
+@@ -1257,11 +1268,47 @@
+ 	volatile uint32_t *left = fPipaIntf + 0xac / 4;
+ 	volatile uint32_t *right = fPipaIntf + 0x8ac / 4;
+ 	uint32_t l = *left, r = *right;
++	/* Copy late in a 120 Hz refresh so the previous scan has passed
++	 * the top rows and the next one cannot catch a ~2 ms copy.
++	 * Predict only a short interval from an observed dual edge. Sleep
++	 * instead of spinning. Re-anchor on drift, wake or missed deadline.
++	 * This is still single-buffer display, never a hardware page flip. */
++	if (fPhaseOffset && fPhasePeriod && fPhaseAnchor) {
++		uint64_t now = mach_absolute_time();
++		uint32_t elapsed = l - fPhaseLeft;
++		if (elapsed < 16 && elapsed == r - fPhaseRight) {
++			uint64_t target = fPhaseAnchor + elapsed * fPhasePeriod + fPhaseOffset;
++			if (target < now) {
++				target += fPhasePeriod;
++				++elapsed;
++			}
++			if (target >= now && target - now <= fPhasePeriod) {
++				IOLockLock(fScaleLock);
++				IOLockSleepDeadline(fScaleLock, &fPhaseAnchor, target, THREAD_UNINT);
++				IOLockUnlock(fScaleLock);
++				uint64_t woke = mach_absolute_time();
++				if (woke >= target && woke - target <= fPhasePeriod / 12 &&
++				    *left - fPhaseLeft == elapsed && *right - fPhaseRight == elapsed) {
++					++fPhaseHits;
++				} else {
++					++fPhaseMiss;
++					fPhaseAnchor = 0;
++				}
++				return;
++			}
++		}
++		fPhaseAnchor = 0;
++	}
+ 	uint64_t end;
+ 	clock_interval_to_deadline(10, NSEC_PER_MSEC, &end);
+ 	do {
+ 		if (*left != l && *right != r) {
+ 			++fSyncs;
++			if (fPhaseOffset) {
++				fPhaseAnchor = mach_absolute_time();
++				fPhaseLeft = *left;
++				fPhaseRight = *right;
++			}
+ 			return;
+ 		}
+ 		IODelay(100);
+@@ -1435,6 +1482,8 @@
+ 							uint64_t inNs, scaleNs, outNs;
+ 							absolutetime_to_nanoseconds(mach_absolute_time() - t3, &outNs);
+ 							if (fScaleLock) {
++								if (fPhaseOffset)
++									IOLog("SWEET FB: Air phase hits %u miss %u\n", fPhaseHits, fPhaseMiss);
+ 								IOLog("SWEET FB: Air crossed %u of %u\n", fCrossed, fAirCopies);
+ 								uint64_t waitNs;
+ 								absolutetime_to_nanoseconds(t3 - t2, &waitNs);
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -573,10 +573,7 @@
+ 	collection->setIntegerValue(kIOHIDEventFieldDigitizerButtonMask, any ? 1 : 0);
+ 	IOLockUnlock(fLock);
+ 
+-	if (was != down) {
+-		IOLog("SWEET HID: touch %d %s at %d,%d%s\n", finger, down ? "down" : "up", x, y,
+-		    fEdge[finger] ? " edge" : "");
+-	}
++	/* Do not persist digitizer coordinates while the keyboard is active. */
+ 	dispatchEvent(collection);
+ 	collection->release();
+ }
