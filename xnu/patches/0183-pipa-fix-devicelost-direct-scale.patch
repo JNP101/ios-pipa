@@ -1,0 +1,500 @@
+--- a/iokit/Kernel/arm/SweetAccelerator.cpp
++++ b/iokit/Kernel/arm/SweetAccelerator.cpp
+@@ -156,7 +156,9 @@
+ 	task_t fTask;
+ 	IOLock *fLock;
+ 	SweetV2BO *fBO;
+-	uint32_t fBOCap;
++	uint32_t *fFreeQ;               /* FIFO free-slot queue: quarantines freed handles against reuse races */
++	uint32_t fBOCap, fBOUsed, fFreeHead, fFreeCount;
++	uint32_t fErrLogged;
+ 	uint64_t *fPageBuf;
+ 	uint64_t fWinBase, fWinSize;    /* this connection's GPU addresses */
+ 	uint32_t fLastFence;            /* of its last submission: waited for before its memory goes */
+@@ -199,13 +201,19 @@
+ 	}
+ 	fTask = owningTask;
+ 	fLock = IOLockAlloc();
+-	fBOCap = 256;
++	fBOCap = 2048;
++	fBOUsed = fFreeHead = fFreeCount = fErrLogged = 0;
+ 	fBO = IONewZero(SweetV2BO, fBOCap);
++	fFreeQ = IONew(uint32_t, fBOCap);
+ 	fPageBuf = IONew(uint64_t, SWEET_V2_PAGEBUF);
+-	if (fLock == NULL || fBO == NULL || fPageBuf == NULL || sweet_gpu_v2_window(&fWinBase, &fWinSize) != 0) {
++	if (fLock == NULL || fBO == NULL || fFreeQ == NULL || fPageBuf == NULL || sweet_gpu_v2_window(&fWinBase, &fWinSize) != 0) {
+ 		IOLog("SWEET MTL: a client: no memory or no GPU window left\n");
+ 		return false;
+ 	}
++	for (uint32_t i = 0; i < fBOCap; i++) {
++		fFreeQ[i] = i;
++	}
++	fFreeCount = fBOCap;
+ 	fEpoch = sweet_gpu_recovery_count();
+ 	proc_selfname(fName, sizeof(fName));
+ 	fSystem = !strcmp(fName, "backboardd") || !strcmp(fName, "SpringBoard");
+@@ -239,6 +247,10 @@
+ 		IODelete(fBO, SweetV2BO, fBOCap);
+ 		fBO = NULL;
+ 	}
++	if (fFreeQ != NULL) {
++		IODelete(fFreeQ, uint32_t, fBOCap);
++		fFreeQ = NULL;
++	}
+ 	if (fPageBuf != NULL) {
+ 		IODelete(fPageBuf, uint64_t, SWEET_V2_PAGEBUF);
+ 		fPageBuf = NULL;
+@@ -260,32 +272,54 @@
+ 	return handle >= 1 && handle <= fBOCap && fBO[handle - 1].md != NULL ? &fBO[handle - 1] : NULL;
+ }
+ 
+-/* With fLock held: the first free slot (the table doubles when full) */
++/*
++ * With fLock held: O(1) FIFO free-slot queue with proactive doubling when < 1024 free slots remain.
++ * Turnip's tu_knl_darwin.cc (darwin_bo_finish) calls NativeAdrenoMethodBoFree() before zeroing its
++ * per-handle dev->bo_map[] entry (memset(bo, 0)); immediate slot-0 reuse lets a concurrent BoAlloc/
++ * BoImport claim the same handle and have its live tu_bo wiped to zeros (triggering DeviceLost).
++ * Appending released slots to the FIFO tail guarantees >= 1024 allocations before any handle reuse.
++ */
+ IOReturn
+ SweetAcceleratorUserClient::newSlot(IOMemoryDescriptor *md, uint64_t bytes, bool imported, uint64_t *handle)
+ {
+-	uint32_t i = 0;
+-
+-	while (i < fBOCap && fBO[i].md != NULL) {
+-		i++;
+-	}
+-	if (i == fBOCap) {
+-		if (fBOCap >= SWEET_V2_MAX_BOS) {
+-			return kIOReturnNoResources;
++	if (fFreeCount < 1024 && fBOCap < SWEET_V2_MAX_BOS) {
++		uint32_t oldCap = fBOCap, newCap = oldCap * 2;
++		SweetV2BO *nb = IONewZero(SweetV2BO, newCap);
++		uint32_t *nq = nb != NULL ? IONew(uint32_t, newCap) : NULL;
++		if (nb != NULL && nq != NULL) {
++			memcpy(nb, fBO, sizeof(*nb) * oldCap);
++			for (uint32_t k = 0; k < fFreeCount; k++) {
++				nq[k] = fFreeQ[(fFreeHead + k) % oldCap];
++			}
++			for (uint32_t j = oldCap; j < newCap; j++) {
++				nq[fFreeCount++] = j;
++			}
++			IODelete(fBO, SweetV2BO, oldCap);
++			IODelete(fFreeQ, uint32_t, oldCap);
++			fBO = nb;
++			fFreeQ = nq;
++			fBOCap = newCap;
++			fFreeHead = 0;
++		} else {
++			if (nb != NULL) {
++				IODelete(nb, SweetV2BO, newCap);
++			}
++			if (nq != NULL) {
++				IODelete(nq, uint32_t, newCap);
++			}
+ 		}
+-		SweetV2BO *n = IONewZero(SweetV2BO, fBOCap * 2);
+-		if (n == NULL) {
+-			return kIOReturnNoMemory;
+-		}
+-		memcpy(n, fBO, sizeof(*n) * fBOCap);
+-		IODelete(fBO, SweetV2BO, fBOCap);
+-		fBO = n;
+-		fBOCap *= 2;
+ 	}
++	if (fFreeCount == 0) {
++		return fBOCap >= SWEET_V2_MAX_BOS ? kIOReturnNoResources : kIOReturnNoMemory;
++	}
++	uint32_t i = fFreeQ[fFreeHead];
++	fFreeHead = (fFreeHead + 1) % fBOCap;
++	fFreeCount--;
+ 	fBO[i].md = md;
+ 	fBO[i].bytes = bytes;
+ 	fBO[i].iova = 0;
+ 	fBO[i].imported = imported;
++	fBOUsed++;
+ 	*handle = i + 1;
+ 	return kIOReturnSuccess;
+ }
+@@ -297,6 +331,7 @@
+ 	if (bo->md == NULL) {
+ 		return;
+ 	}
++	uint32_t idx = (uint32_t)(bo - fBO);
+ 	if (bo->iova != 0) {
+ 		sweet_gpu_v2_unmap(bo->iova, bo->bytes);
+ 	}
+@@ -307,6 +342,14 @@
+ 	}
+ 	bo->md->release();
+ 	bzero(bo, sizeof(*bo));
++	if (fBOUsed > 0) {
++		fBOUsed--;
++	}
++	if (fFreeQ != NULL && fFreeCount < fBOCap) {
++		uint32_t tail = (fFreeHead + fFreeCount) % fBOCap;
++		fFreeQ[tail] = idx;
++		fFreeCount++;
++	}
+ }
+ 
+ /*
+@@ -346,6 +389,10 @@
+ 	}
+ 	IOLockUnlock(fLock);
+ 	if (md == NULL) {
++		if (__atomic_fetch_add(&fErrLogged, 1u, __ATOMIC_RELAXED) < 32) {
++			IOLog("SWEET MTL: %s clientMemoryForType(%u) refused (bos=%u/%u)\n", fName,
++			    (unsigned)type, fBOUsed, fBOCap);
++		}
+ 		return kIOReturnBadArgument;
+ 	}
+ 	*options = (*options & ~kIOMapCacheMask) | kIOMapWriteCombineCache;
+@@ -363,12 +410,23 @@
+ 	uint32_t osz = o != NULL ? args->structureOutputSize : 0;
+ 	IOReturn r;
+ 
++	uint32_t usedMethod = selector;
++	uint32_t usedIn = isz;
++
+ 	if (isz >= 8 && w[0] == SWEET_V2_TUNNEL) {
+ 		/* {'NTNL', 0xffffffff}: Turnip's probe for a selector that is let through */
++		usedMethod = w[1];
++		usedIn = isz - 8;
+ 		r = w[1] == 0xffffffffu ? kIOReturnSuccess : call(w[1], w + 2, isz - 8, o, &osz);
+ 	} else {
+ 		r = call(selector, isz ? args->structureInput : NULL, isz, o, &osz);
+ 	}
++	if (r != kIOReturnSuccess && r != kIOReturnTimeout) {
++		if (__atomic_fetch_add(&fErrLogged, 1u, __ATOMIC_RELAXED) < 32) {
++			IOLog("SWEET MTL: %s method %u error %#x (in=%u bos=%u/%u)\n", fName,
++			    usedMethod, (unsigned)r, usedIn, fBOUsed, fBOCap);
++		}
++	}
+ 	if (o != NULL) {
+ 		args->structureOutputSize = r == kIOReturnSuccess ? osz : 0;
+ 	}
+--- a/iokit/Kernel/arm/SweetGPU.cpp
++++ b/iokit/Kernel/arm/SweetGPU.cpp
+@@ -428,10 +428,13 @@
+ 	return fence;
+ }
+ 
+-/* 0 once the fence has passed; ETIMEDOUT. A timeout of 0 looks once; a long wait that comes to nothing recovers the core. */
++/* 0 once the fence has passed; ETIMEDOUT. Turnip waits in 100 ms slices, so track cumulative stall across slices
++ * and recover the core if a single fence stalls for >= 2 s without progress. */
+ int
+ sweet_gpu_v2_wait(uint32_t fence, uint64_t timeout_ns)
+ {
++	static uint32_t gV2StallFence;
++	static uint64_t gV2StallSince;
+ 	bool done;
+ 
+ 	IOLockLock(gGPULock);
+@@ -440,6 +443,26 @@
+ 	} else {
+ 		uint64_t ms = (timeout_ns + NSEC_PER_MSEC - 1) / NSEC_PER_MSEC;
+ 		done = gpuWait(fence, ms > GPU_PATIENCE_MS ? GPU_PATIENCE_MS : ms);
++		if (done) {
++			if (gV2StallFence == fence) {
++				gV2StallFence = 0;
++			}
++		} else if (!gGPUStopped) {
++			uint64_t now = mach_absolute_time();
++			if (gV2StallFence != fence) {
++				gV2StallFence = fence;
++				gV2StallSince = now;
++			} else {
++				uint64_t stall_ns = 0;
++				absolutetime_to_nanoseconds(now - gV2StallSince, &stall_ns);
++				if (stall_ns >= 2000000000ull) {
++					sweet_gpu_report("no answer (Turnip)");
++					gGPUStopped = !sweet_gpu_recover();
++					gV2StallFence = 0;
++					done = sweet_gpu_done(fence);
++				}
++			}
++		}
+ 	}
+ 	IOLockUnlock(gGPULock);
+ 	return done ? 0 : ETIMEDOUT;
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -272,8 +272,8 @@
+ 	IOLock       *fWorkerLock;
+ 	uint32_t      fWorkerGen, fWorkerDone;
+ 	volatile uint32_t fJobNextRow;
+-	int           fWorkerCount, fJobMode;   /* 1 = parallel civac+snap, 2 = parallel bilinear scale */
+-	bool          fJobDoCivac;
++	int           fWorkerCount, fJobMode;   /* 1 = parallel civac(+snap), 2 = parallel bilinear scale */
++	bool          fJobDoCivac, fJobFastPacked, fDirectScale;
+ 	struct { AppleCLCD *fb; int id; } fWorkerArgs[3];
+ 	uint64_t      fJobBase, fJobRow, fJobDst, fJobDstRow;
+ 	int32_t       fJobSx, fJobW, fJobDy, fJobH;
+@@ -286,13 +286,13 @@
+ 	    uint32_t totalH, bool doCivac);
+ 	void          scaleBand(uint32_t *lineBuf, uint32_t *outRow, uint64_t base, uint64_t row,
+ 	    uint64_t dst, uint64_t dstRow, int32_t sx, int32_t w, int32_t dy, int32_t h,
+-	    uint32_t px0, uint32_t px1, uint32_t py0, uint32_t py1);
++	    uint32_t px0, uint32_t px1, uint32_t py0, uint32_t py1, bool fastPacked);
+ 	void          scaleChunks(uint32_t *lineBuf, uint32_t *outRow, uint64_t base, uint64_t row,
+ 	    uint64_t dst, uint64_t dstRow, int32_t sx, int32_t w, int32_t dy, int32_t h,
+-	    uint32_t px0, uint32_t px1, uint32_t py1);
++	    uint32_t px0, uint32_t px1, uint32_t py1, bool fastPacked);
+ 	void          presentSmoothParallel(uint64_t base, uint64_t row, uint64_t dst, uint64_t dstRow,
+ 	    int32_t sx, int32_t w, int32_t dy, int32_t h,
+-	    uint32_t px0, uint32_t px1, uint32_t py0, uint32_t py1);
++	    uint32_t px0, uint32_t px1, uint32_t py0, uint32_t py1, bool fastPacked);
+ 	/* Air mode 4: one snapshot in flight, accepted only from the task
+ 	 * that submitted the swap. No raw addresses pass through this ABI. */
+ 	IOLock *fScaleLock;
+@@ -595,7 +595,10 @@
+ 	fWorkerGen = fWorkerDone = 0;
+ 	fJobNextRow = 0;
+ 	fWorkerCount = fJobMode = 0;
+-	fJobDoCivac = false;
++	fJobDoCivac = fJobFastPacked = false;
++	int directScale = 1;
++	PE_parse_boot_argn("pipa_direct_scale", &directScale, sizeof(directScale));
++	fDirectScale = directScale != 0;
+ 	fPhaseAnchor = fPhasePeriod = fPhaseOffset = 0;
+ 	fPhaseLeft = fPhaseRight = fPhaseHits = fPhaseMiss = 0;
+ 	fScaleLock = NULL;
+@@ -893,6 +896,24 @@
+ 		}
+ 		fDirty = false;
+ 		IOLockUnlock(fLock);
++		/* (0183) Check Turnip GPU fence before claiming a flip frame or entering present(). */
++		if (recV2Fence != 0 && !sweet_gpu_v2_fence_ready(recV2Fence)) {
++			if (++fV2BusyRetries < 350) {
++				IODelay(300);
++				IOLockLock(fLock);
++				fStatV2Waits++;
++				fStatBusy++;
++				if (!fDirty) {
++					fScalePending = producer;
++					fPendingV2Fence = recV2Fence;
++					memcpy(fPending, rec, SWEET_FB_SWAP_REC_SIZE);
++					fDirty = true;
++				}
++				fPresentWanted = true;
++				continue;
++			}
++			fV2BusyRetries = 0;
++		}
+ 		uint64_t began = mach_absolute_time();
+ 		/*
+ 		 * (xnu 0156) where to draw: with flips and a swap covering the display, the frame neither scanned nor waiting
+@@ -1216,6 +1237,7 @@
+ 		seen = fWorkerGen;
+ 		int mode = fJobMode;
+ 		bool doCivac = fJobDoCivac;
++		bool fastPacked = fJobFastPacked;
+ 		uint64_t base = fJobBase, row = fJobRow, dst = fJobDst, dstRow = fJobDstRow;
+ 		int32_t sx = fJobSx, w = fJobW, dy = fJobDy, h = fJobH;
+ 		uint32_t px0 = fJobPx0, px1 = fJobPx1, py1 = fJobPy1;
+@@ -1224,7 +1246,7 @@
+ 		if (mode == 1) {
+ 			snapChunks(base, row, dst, dstRow, py1, doCivac);
+ 		} else if (mode == 2 && lineBuf != NULL) {
+-			scaleChunks(lineBuf, outRow, base, row, dst, dstRow, sx, w, dy, h, px0, px1, py1);
++			scaleChunks(lineBuf, outRow, base, row, dst, dstRow, sx, w, dy, h, px0, px1, py1, fastPacked);
+ 		}
+ 
+ 		IOLockLock(fWorkerLock);
+@@ -1253,9 +1275,11 @@
+ 			    : ((uint64_t)(y1 - y0) * srcRow);
+ 			sweet_gpu_to_memory((void *)(srcBase + (uint64_t)y0 * srcRow), chunkBytes);
+ 		}
+-		for (uint32_t y = y0; y < y1; ++y) {
+-			memcpy((void *)(dstBase + (uint64_t)y * dstRow),
+-			    (const void *)(srcBase + (uint64_t)y * srcRow), (size_t)dstRow);
++		if (dstBase != 0) {
++			for (uint32_t y = y0; y < y1; ++y) {
++				memcpy((void *)(dstBase + (uint64_t)y * dstRow),
++				    (const void *)(srcBase + (uint64_t)y * srcRow), (size_t)dstRow);
++			}
+ 		}
+ 	}
+ }
+@@ -1268,9 +1292,11 @@
+ 		if (doCivac) {
+ 			sweet_gpu_to_memory((void *)srcBase, (uint64_t)(totalH - 1) * srcRow + dstRow);
+ 		}
+-		for (uint32_t y = 0; y < totalH; ++y) {
+-			memcpy((void *)(dstBase + (uint64_t)y * dstRow),
+-			    (const void *)(srcBase + (uint64_t)y * srcRow), (size_t)dstRow);
++		if (dstBase != 0) {
++			for (uint32_t y = 0; y < totalH; ++y) {
++				memcpy((void *)(dstBase + (uint64_t)y * dstRow),
++				    (const void *)(srcBase + (uint64_t)y * srcRow), (size_t)dstRow);
++			}
+ 		}
+ 		return;
+ 	}
+@@ -1300,7 +1326,7 @@
+ void
+ AppleCLCD::scaleBand(uint32_t *lineBuf, uint32_t *outRow, uint64_t base, uint64_t row,
+     uint64_t dst, uint64_t dstRow, int32_t sx, int32_t w, int32_t dy, int32_t h,
+-    uint32_t px0, uint32_t px1, uint32_t py0, uint32_t py1)
++    uint32_t px0, uint32_t px1, uint32_t py0, uint32_t py1, bool fastPacked)
+ {
+ 	uint32_t n = px1 - px0;
+ 	if (n == 0 || py0 >= py1) {
+@@ -1310,8 +1336,8 @@
+ 	if (c1 > (uint32_t)(sx + w - 1)) {
+ 		c1 = (uint32_t)(sx + w - 1);
+ 	}
+-	bool fastPacked = fXPacked != NULL && outRow != NULL && px0 == 0 &&
+-	    fAirSnap != NULL && base == (uintptr_t)fAirSnap && (uint32_t)(sx + w) <= fLogicalW;
++	bool useFastPacked = fastPacked && fXPacked != NULL && outRow != NULL && px0 == 0 &&
++	    (uint32_t)(sx + w) <= fLogicalW;
+ 	const uint32_t *xpacked = fXPacked;
+ 	for (uint32_t py = py0; py < py1; py++) {
+ 		int32_t at = ((int32_t)py - fFitBand) * fFitDen;
+@@ -1338,7 +1364,7 @@
+ 			}
+ 			line = lineBuf;
+ 		}
+-		if (fastPacked) {
++		if (useFastPacked) {
+ 			uint32_t i = 0;
+ 			for (; i + 1 < n; i += 2) {
+ 				uint32_t k0 = xpacked[i], k1 = xpacked[i + 1];
+@@ -1376,7 +1402,7 @@
+ void
+ AppleCLCD::scaleChunks(uint32_t *lineBuf, uint32_t *outRow, uint64_t base, uint64_t row,
+     uint64_t dst, uint64_t dstRow, int32_t sx, int32_t w, int32_t dy, int32_t h,
+-    uint32_t px0, uint32_t px1, uint32_t py1)
++    uint32_t px0, uint32_t px1, uint32_t py1, bool fastPacked)
+ {
+ 	for (;;) {
+ 		uint32_t y0 = __atomic_fetch_add(&fJobNextRow, 32u, __ATOMIC_RELAXED);
+@@ -1387,7 +1413,7 @@
+ 		if (y1 > py1) {
+ 			y1 = py1;
+ 		}
+-		scaleBand(lineBuf, outRow, base, row, dst, dstRow, sx, w, dy, h, px0, px1, y0, y1);
++		scaleBand(lineBuf, outRow, base, row, dst, dstRow, sx, w, dy, h, px0, px1, y0, y1, fastPacked);
+ 	}
+ 	__asm__ volatile("dsb sy" ::: "memory");
+ }
+@@ -1395,15 +1421,16 @@
+ void
+ AppleCLCD::presentSmoothParallel(uint64_t base, uint64_t row, uint64_t dst, uint64_t dstRow,
+     int32_t sx, int32_t w, int32_t dy, int32_t h,
+-    uint32_t px0, uint32_t px1, uint32_t py0, uint32_t py1)
++    uint32_t px0, uint32_t px1, uint32_t py0, uint32_t py1, bool fastPacked)
+ {
+ 	if (fWorkerLock == NULL || fWorkerCount <= 0 || py1 <= py0 + 64) {
+-		scaleBand(fLine, fOutRow, base, row, dst, dstRow, sx, w, dy, h, px0, px1, py0, py1);
++		scaleBand(fLine, fOutRow, base, row, dst, dstRow, sx, w, dy, h, px0, px1, py0, py1, fastPacked);
+ 		__asm__ volatile("dsb sy" ::: "memory");
+ 		return;
+ 	}
+ 	IOLockLock(fWorkerLock);
+ 	fJobMode = 2;
++	fJobFastPacked = fastPacked;
+ 	fJobBase = base;
+ 	fJobRow = row;
+ 	fJobDst = dst;
+@@ -1422,7 +1449,7 @@
+ 	IOLockWakeup(fWorkerLock, &fWorkerGen, false);
+ 	IOLockUnlock(fWorkerLock);
+ 
+-	scaleChunks(fLine, fOutRow, base, row, dst, dstRow, sx, w, dy, h, px0, px1, py1);
++	scaleChunks(fLine, fOutRow, base, row, dst, dstRow, sx, w, dy, h, px0, px1, py1, fastPacked);
+ 
+ 	IOLockLock(fWorkerLock);
+ 	while (fWorkerDone < (uint32_t)fWorkerCount) {
+@@ -1436,7 +1463,7 @@
+ AppleCLCD::presentSmooth(uint64_t base, uint64_t row, int32_t sx, int32_t w, int32_t dy, int32_t h,
+     uint32_t px0, uint32_t px1, uint32_t py0, uint32_t py1)
+ {
+-	scaleBand(fLine, fOutRow, base, row, fDraw, fDrawRow, sx, w, dy, h, px0, px1, py0, py1);
++	scaleBand(fLine, fOutRow, base, row, fDraw, fDrawRow, sx, w, dy, h, px0, px1, py0, py1, false);
+ 	__asm__ volatile("dsb sy" ::: "memory");
+ }
+ 
+@@ -1639,14 +1666,6 @@
+ {
+ 	uint32_t mask = get32(rec, 0x104);
+ 
+-	if (v2Fence != 0 && !sweet_gpu_v2_fence_ready(v2Fence)) {
+-		if (++fV2BusyRetries < 500) {
+-			fStatV2Waits++;
+-			return false;
+-		}
+-		fV2BusyRetries = 0;
+-	}
+-
+ 	for (uint32_t layer = 0; layer < SWEET_FB_LAYERS; layer++) {
+ 		uint32_t id = get32(rec, 0x54 + 4 * layer);
+ 		SweetSurface *s;
+@@ -1796,15 +1815,39 @@
+ 							sweet_cpufreq_boost(50);
+ 						}
+ 						uint32_t fenceBefore = sweet_gpu_v2_task_fence(producer);
+-						snapParallel(src + start, row, (uintptr_t)fAirSnap, packed, fLogicalH, v2Fence != 0);
+-						uint32_t fenceAfter = sweet_gpu_v2_task_fence(producer);
+-						if (fenceBefore != fenceAfter) {
+-							++fSnapRaces;
+-						}
+-						const uint64_t t1 = mach_absolute_time();
+-						if (fFlipCount == 3) {
++						if (fFlipCount == 3 && fDirectScale) {
++							/* (0183) Zero-snapshot path: parallel dc civac + direct 4-core bilinear
++							 * scale from IOSurface to off-screen flip frame (saves 30.4 MB DRAM/frame). */
++							if (v2Fence != 0) {
++								snapParallel(src + start, row, 0, packed, fLogicalH, true);
++							}
++							const uint64_t t1 = mach_absolute_time();
++							bool canFastPacked = (uint64_t)(fLogicalH - 1) * row + packed + 4 <=
++							    s->memory->getLength() - start;
++							presentSmoothParallel(src + start, row, fDraw, fDrawRow,
++							    0, w, 0, h, 0, px1, 0, py1, canFastPacked);
++							uint32_t fenceAfter = sweet_gpu_v2_task_fence(producer);
++							if (fenceBefore != fenceAfter) {
++								++fSnapRaces;
++							}
++							const uint64_t t2 = mach_absolute_time();
++							if ((fAirCopies++ % 60) == 0) {
++								uint64_t civNs, scaleNs;
++								absolutetime_to_nanoseconds(t1 - t0, &civNs);
++								absolutetime_to_nanoseconds(t2 - t1, &scaleNs);
++								IOLog("SWEET FB: Air flip %u civac %llu snap 0 scale %llu us races %u v2waits %u\n",
++								    fAirCopies, civNs / 1000ULL, scaleNs / 1000ULL,
++								    fSnapRaces, fStatV2Waits);
++							}
++						} else if (fFlipCount == 3) {
++							snapParallel(src + start, row, (uintptr_t)fAirSnap, packed, fLogicalH, v2Fence != 0);
++							uint32_t fenceAfter = sweet_gpu_v2_task_fence(producer);
++							if (fenceBefore != fenceAfter) {
++								++fSnapRaces;
++							}
++							const uint64_t t1 = mach_absolute_time();
+ 							presentSmoothParallel((uintptr_t)fAirSnap, packed, fDraw, fDrawRow,
+-							    0, w, 0, h, 0, px1, 0, py1);
++							    0, w, 0, h, 0, px1, 0, py1, true);
+ 							const uint64_t t2 = mach_absolute_time();
+ 							if ((fAirCopies++ % 60) == 0) {
+ 								uint64_t snapNs, scaleNs;
+@@ -1815,11 +1858,17 @@
+ 								    fSnapRaces, fStatV2Waits);
+ 							}
+ 						} else {
++							snapParallel(src + start, row, (uintptr_t)fAirSnap, packed, fLogicalH, v2Fence != 0);
++							uint32_t fenceAfter = sweet_gpu_v2_task_fence(producer);
++							if (fenceBefore != fenceAfter) {
++								++fSnapRaces;
++							}
++							const uint64_t t1 = mach_absolute_time();
+ 							const uintptr_t panel = fDraw;
+ 							fDraw = (uintptr_t)(fAirScratch + packed * fLogicalH);
+ 							if (!scaleAir()) {
+ 								presentSmoothParallel((uintptr_t)fAirSnap, packed, fDraw, fRowBytes,
+-								    0, w, 0, h, 0, px1, 0, py1);
++								    0, w, 0, h, 0, px1, 0, py1, true);
+ 							}
+ 							const uint64_t t2 = mach_absolute_time();
+ 							alignAir();
