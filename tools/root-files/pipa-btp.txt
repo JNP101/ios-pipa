@@ -1,0 +1,2 @@
+/usr/local/bin/btp=shim/out/btp 0:0:0755
+/private/var/sweet-metal/run=tools/root-files/pipa-btp-run 0:0:0644

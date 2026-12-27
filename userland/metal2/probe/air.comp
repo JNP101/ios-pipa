@@ -1,0 +1,21 @@
+#version 450
+// Match the two integer interpolation steps of SweetFramebuffer::presentSmooth.
+layout(local_size_x=16,local_size_y=8) in;
+layout(set=0,binding=0,std430) readonly buffer Source {uint src[];};
+layout(set=0,binding=1,std430) writeonly buffer Panel {uint dst[];};
+uint blend(uint a,uint b,uint w){
+    uint v=256u-w, mask=0xff00ffu;
+    uint rb=(((a&mask)*v+(b&mask)*w)>>8u)&mask;
+    uint ag=(((a>>8u)&mask)*v+((b>>8u)&mask)*w)&~mask;
+    return rb|ag;
+}
+void main(){
+    uvec2 pos=gl_GlobalInvocationID.xy;
+    if (pos.x>=1800u || pos.y>=2880u) return;
+    uvec2 p=pos*77u, lo=p/90u, hi=min(lo+1u,uvec2(1539u,2463u));
+    uvec2 w=(p%90u)*256u/90u;
+    uint top=lo.y*1540u, bottom=hi.y*1540u;
+    uint l=blend(src[top+lo.x],src[bottom+lo.x],w.y);
+    uint r=blend(src[top+hi.x],src[bottom+hi.x],w.y);
+    dst[pos.y*1800u+pos.x]=blend(l,r,w.x);
+}

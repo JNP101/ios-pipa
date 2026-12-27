@@ -1,0 +1,13 @@
+--- a/bsd/dev/sweet_spmi.c
++++ b/bsd/dev/sweet_spmi.c
+@@ -90,7 +90,9 @@
+ 	unsigned peripheral = addr >> 8;
+ 	bool charger = peripheral >= 0x10 && peripheral <= 0x13;
+ 	bool pm6150 = sid == 0 && (charger || peripheral == 0x48);
+-	bool pm8150b = sid == 2 && (charger || peripheral == 0x40 || peripheral == 0x41);
++	/* Gen4 temperature is a separate two-byte input at FG + 0x288. */
++	bool pm8150b = sid == 2 && (charger || peripheral == 0x40 || peripheral == 0x41 ||
++	    addr == 0x4288u || addr == 0x4289u);
+ 	if (!sp_ready || !out || addr > 0xffffu || !(pm6150 || pm8150b)) {
+ 		return -1;
+ 	}

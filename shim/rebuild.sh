@@ -1,6 +1,6 @@
 #!/bin/bash
 set -euo pipefail
-cd /mnt/c/Users/nisha/.gemini/antigravity/scratch/ios-pipa/shim
+cd "$(dirname "$0")"
 rm -f out/*.o out/shim.elf out/Image out/Image.gz out/kernel_with_dtb out/test-shim-boot.img out/pipa-logdump.img
 
 CC=aarch64-linux-gnu-gcc

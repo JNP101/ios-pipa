@@ -1,0 +1,4 @@
+# Exercise the same Turnip library as SweetMetal2 after the UI starts.
+delay 65
+env TU_DARWIN_SERVICE=IOAcceleratorES
+/usr/local/bin/vktest /System/Library/Extensions/SweetMetal2.bundle/libvulkan_freedreno.dylib

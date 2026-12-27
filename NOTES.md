@@ -1,5 +1,525 @@
 # ios-pipa (iOS 26 & iPadOS on Xiaomi Pad 6, pipa) - Engineering Notes
 
+## 2026-12-25 — iPadOS 16.7.16 on the Tianma Pad 6
+
+### 2026-12-27 — Pause after Air Phase and Air Audio
+
+* Resume display work first. Keep Air sizing, sharp text and working blur.
+  Motion still tears. Check for GPU reuse of the source during the CPU
+  snapshot and check dual display timing independently. No new GPU fix
+  tested or applied since Air Phase. Leave audio for later.
+* Last tested kernel 0cb83b3 on pipa-air-11, Actions run 52100188348.
+  Patch 0180 has only been tested locally. No new image booted.
+* Public pipa-dev.sh takes PIPA_SERIAL for fastboot, PIPA_TABLET for SSH
+  and PIPA_WIFI_MAC for builds. Supply private firmware and the local
+  file manifest separately. Local captures and boot images stay private.
+
+### 2026-12-27 — Air Audio offline stereo test passed
+
+* Nura Wi-Fi SSH capture work-ipsw/ipad-log-46iL4DD9/sweetlog.txt,
+  flush 58, filtered before saving. User heard the two test pulses.
+  btp ran at line 6385, saw stereo A2DP, prepared and started the WAV,
+  saw active playback on the stereo route and exited with result 0.
+  AVDTP Start and a media packet counter sample occurred in this same
+  window (counter 256 cumulative). No disconnect or mediaserverd crash
+  observed. One mediaserverd launch. No Safari launch in this test.
+* This confirms short Bluetooth media playback. Longer app playback,
+  YouTube, and internal speaker output remain separate tests. Air Phase
+  saw seven mediaserverd aborts. Do not infer they are fixed.
+  Battery stayed at 67% with USB present, median net current -330 mA.
+  Tablet left in Nura. No additional boot or changes to GitHub.
+
+### 2026-12-27 — Air Phase observations and offline audio test
+
+* Captured Air Phase via Wi-Fi Nura SSH, work-ipsw/ipad-log-6m1AjG1u/
+  sweetlog.txt flush 481 with touch filtering. Air phase hits 2836,
+  misses 599 and 3434/5581 refresh counter crossings. User reports
+  tearing persists. WPA2 joined, YouTube failed to load. Seven SIGABRT
+  exits of mediaserverd with the same initial stack frames. AVDTP
+  reached at least 2048 media packets before a reconnect reset the
+  counter. No confirmation of sound. Battery 69 to 67 percent, 125 of
+  132 samples net discharge while USB present, median -473 mA.
+* All 132 Gen4 temperature reads failed. Local 0180 adds only the two
+  temperature addresses on SID 2 to the SPMI observer read filter.
+  Host-tested all 16 SIDs and 65536 addresses and compiled ARM64 object.
+  No device verification yet. The fix is absent from the Phase kernel.
+* Verified Air Audio SHA256, temporary boot returned OKAY over USB
+  after Nura SSH via Wi-Fi. Await test with BT headphones.
+* Audited the GitHub main README at 48e1749. It overstates speaker
+  output and display flips and understates measured battery capacity.
+  Test results above apply to the pipa-air-11 builds. No README edits
+  or publication made in response to the recommendation question.
+
+* User reports tearing persists. YouTube pages did not load. No sound
+  heard from the alert preview. Charge indication uncertain. Await
+  Air Phase capture from Nura before starting another temporary boot.
+  Check phase hits/misses, AVDTP signals, media traffic and net current
+  intervals. Never use network or touchscreen identity data in reports.
+* Local pipa-dev.sh build-air-audio uses the verified Phase kernel, Air
+  display and a one-shot standalone userland/audio/probe/btp.c process.
+  Starts after 40s, watches AVAudioSession output for up to 180s. If
+  stereo Bluetooth is selected, attempts two quiet 500 Hz pulses via
+  AVAudioPlayer once. No network, microphone or hardware volume changes.
+  Requires a paired A2DP sink and manual listening confirmation.
+  This test does not enable the internal speakers. Host-side WAV checked
+  with ffmpeg (2s at 48k, -24.6 dBFS peak). ARM64 link, payload and boot
+  header verified. Image SHA256
+  878d4db05df6d354793dc2218fbad6eb3b56d421180fff20cb9f570fe92f7397.
+  Local build log /tmp/pipa-round/audio-build.log. Air Audio untested.
+
+### 2026-12-27 — Air Phase experiment
+
+* 21:04 Bangkok. Nura USB data role switched to host after a brief
+  enumeration. Confirmed greeter and iosroot via Wi-Fi SSH, restarted
+  into bootloader, verified fastboot product pipa and image digest,
+  then temporary boot air-phase returned OKAY. No flash. Battery was
+  68% before reboot. Await Home, motion, Bluetooth audio and charging
+  tests. Next capture should include Air phase counters, Gen4
+  temperature and any AVDTP activity.
+
+* Air Phase verified. Intel CI 52100188348 attempt 2 passed after
+  Intel attempt 1 and ARM 52101937052 timed out waiting for runners.
+  Local build log /tmp/pipa-round/build-phase.log. Verified 1540x2464
+  @2x, payload, shim, kernel checksum and omission of HID touch log
+  format string. shim/out/pipa-ipad67-air-phase.img SHA256
+  c8dec424ee2eaaad806801bc885fc807792a792a27cc26d6cf89e67debc45f7e.
+* Nura 21 USB SDP samples at 5s before the first suspend. Median USB
+  input 96.864 mA per pm8150b-charger, 500 mA current_max, battery
+  median -522.46 mA at 30 C. s2idle stopped SSH during disconnection.
+  At 19:10 local, Wi-Fi SSH while on DCP yielded 3 samples at 63%,
+  battery +6986.8, +6863.8 and +6880.9 mA at 35 C. PM8150B input
+  current and voltage reported zero on DCP. These samples describe
+  battery-side current in Nura only. Verify iPadOS separately. No
+  charging limits were changed.
+
+* Patch 0179, commit 0cb83b3 on pipa-air-11, CI 52100188348 (Intel host,
+  ARM64 kernel). Local profile air-phase restores the Air canvas, preserves
+  air_edge=30 and requests air_phase=7200. Air Quiet remains the no-log
+  fallback. No packet trace or raw touch reporting enabled in Air Phase.
+  Patch removes HID coordinate logs and gates the controller's initial
+  report behind the explicit raw debug option. Keep the raw option off.
+* Phase scheduling uses both INTF counters and a short 120 Hz prediction
+  span. It sleeps until late in the refresh, with periodic re-anchoring.
+  A counter crossing during this copy is expected. Check actual motion
+  and responsiveness. No panel register writes or hardware page flips.
+* Local Clang built all five modified ARM64 objects against the CI
+  51971269434 tree. tools/pipa-phase-test.py checked 5000 simulated
+  displays, timeout and wake drift plus one-link AVDTP setup, media and
+  malformed ACL frames. AVDTP counters cover the first two L2CAP channels
+  on one classic handle, without decoding audio. No proof of audibility.
+* Nura qcom_fg_gen4_get_temperature on 7.2.4-pipa-fc reads little-endian
+  0x4288. Raw 0x001d matched sysfs 290 deci-C. Gauge interval 5 seconds
+  in this XNU build. No charger control writes. tools/pipa-power-check.sh
+  samples PM8150B USB and qcom-battery separately, excluding the stylus.
+* Read-only tools/pipa-amp-profiles.py accepts the Nura ACF via stdin.
+  Checked the Linux aw88395_data_type.h format. All four AW88261 channels
+  have Music, Mmi and Receiver banks, 57 registers per bank, three Music
+  settings differ across channels. No firmware in git. Pipa still needs
+  ADSP bring-up, TDM routing and AW88261 support before built-in output.
+
+### 2026-12-27 — Numeric input confirmed on Air Native
+
+* User confirmed that flicking down on Q types 1 and on W types 2.
+  This provides working numeric input. The dedicated 123 toggle remains
+  unverified on Air Native. No evidence yet that changing the resolution
+  was necessary. Keep the preferred Air sizing available via air-quiet.
+
+### 2026-12-27 — Air Touch results and native keyboard check
+
+* Air Touch user test confirmed Home swipe and Google via WPA2 hotspot.
+  Numeric layout did not switch on either full or floating keyboard.
+  Tapping 123 then Q produced q. Do not narrow edge hints again based
+  on this symptom. Shift and hold-drag from 123 remain untested.
+* Pulled work-ipsw/ipad-log-6mY2Jtkb/sweetlog.txt flush 526 through
+  tools/pipa-log.py --no-touch - before saving. No raw binary kept for
+  this capture. Three open joins, 217 outbound DNS packets, 0 incoming.
+  Fourth join WPA2, 60 UDP/53 each direction, HTTPS traffic. Safari
+  started once. No Settings, SpringBoard or backboardd crash observed.
+* Local pipa-dev.sh profile air-native uses the same XNU kernel from
+  51971269434 and 30 px edge hints, 1800 x 2880 @2x and sweetfb_fit=0.
+  Verified header, ADT and payload. Temporary fastboot boot returned OKAY.
+  SHA256 8a39ec995ea786882faaf28b5a286b1e42e225ebff4f89d25c77bfa3d91794cf.
+  Compare keyboard layout, Shift and numeric switch with Air Touch.
+  Use air-quiet for normal 1540 x 2464 sizing on the same kernel.
+  Both quiet and native set sweetlog=0 and omit network tracing.
+  UFS log remains from an older boot, so do not attribute it to these
+  profiles. This setting leaves pre-existing log contents intact.
+
+### 2026-12-26 — Air Touch sent to Pad 6
+
+* Second Air Net capture work-ipsw/ipad-log-2XERBwqD/sweetlog.txt,
+  flush 2501. 212 touch downs and 212 ups, 23 flagged edge, 13 would
+  change to ordinary touches at 30 px. One nearby triple entirely in
+  that band. Several repeated groups inside the screen too. A key
+  identity cannot be inferred from these counts. Settings crashed once
+  (signal 11). No SpringBoard or backboardd crash.
+* The WPA2 network used by Nura appeared in scan results but only one
+  open join was recorded. No WPA2 join attempt, no Safari exec in log.
+  1410 outbound IPv4 UDP/53 packets to two resolvers, zero replies in
+  the trace. No web SYN observed. Do not interpret as a WPA2 failure.
+* Air Touch checksum matched and temporary fastboot boot returned OKAY.
+  Await Home confirmation, numeric keyboard and Home swipe check, then
+  Wi-Fi if possible. Use a disposable hotspot password for manual tests
+  because the pre-existing HID logs include touch positions.
+
+### 2026-12-26 — Keyboard switch on Air Net
+
+* User reports letters work but tapping the numeric layout key has no
+  visible effect. Suggested a floating keyboard in the middle of the
+  screen for comparison. Second Air Net capture above. Do not print
+  raw HID positions from typing sessions. The local report aggregates
+  nearby taps and their edge flags. No root cause established yet.
+* Experimental 0178, daefe46, pipa-air-11 CI 51967429312. Existing
+  sweet_touch scales 1800 x 2880 to 1080 x 2400 so the 48-unit edge
+  hint covers 80 x 57.6 physical pixels. Only the local air-touch
+  profile adds air_edge=30 (18 x 25 HID units). Home and Dock swipes
+  need a regression check. The original Air Net image stays available.
+  Host tests checked all 5184000 pixels, defaults and invalid values.
+* ARM runner unavailable twice. Attempt 3 superseded. Built SweetHID
+  locally as an ARM64 Mach-O object against the 51824754766 build tree.
+  b1756dc adds a macos-15-intel build_host option to xnu.yml with
+  the normal macos-15 default. CI 51971269434 succeeded using Intel
+  to cross-compile the same ARM64 target. Kernel checksum, boot arguments
+  and payload verified. Build log /tmp/pipa-input/build-touch.log.
+  shim/out/pipa-ipad67-air-touch.img SHA256
+  8417fc60f866b159f25d6da7362286fa5a17043e778029a7e10fd1995204b517.
+  Boot command is bash pipa-dev.sh boot air-touch.
+  Compare numeric key and Home swipe, WPA2 and Safari in the same run.
+
+### 2026-12-26 — Air Net resumed
+
+* Captured work-ipsw/ipad-log-XZhZ8UaP/sweetlog.txt (flush 254) via
+  Nura before reboot. One automatic open join, channels 36 and 149
+  scanned, IPv4 and default route installed. 616 traced frames, 193
+  outbound UDP/53 packets to two resolvers and zero UDP/53 replies.
+  No Safari exec or web SYN observed. All three recent iPadOS logs
+  show open joins. These counts alone do not identify the failure.
+* Nura on a different WPA2 network (channel 44) resolved example.com
+  and fetched HTTPS 200. Verified Air Net checksum and temporary boot
+  via USB (OKAY). Compare WPA2 and open joins before changing drivers.
+  tools/pipa-report.py now separates network sessions. Tested split
+  traces and checked that the summary omits network addresses.
+
+### 2026-12-26 — Previous pause
+
+* Air Net was sent via temporary fastboot boot (OKAY). Home screen,
+  Safari results and an Air Net capture are still unconfirmed. No flash.
+* Last confirmed test was Air Batch (8MvDHstO). Smooth UI with tearing,
+  wake worked, Safari offline despite IPv4 and a route, no audible output,
+  battery 80% to 78% with mostly negative current. Air Sync is the fallback.
+* When the user resumes, check the current boot and any existing test
+  results first. If already back in Nura, collect the log before another
+  iPadOS boot. Pending Safari checks in order are http://1.1.1.1,
+  http://neverssl.com and https://www.google.com. Record exact errors.
+  Compare DNS and TCP counts with tools/pipa-report.py. Keep raw logs local.
+
+### Current state at a glance
+
+* 2026-12-26 Air Batch experiment on pipa-air-11, 075eac7, XNU CI
+  51824754766, patch 0177 plus wifi/lx/src/lx_80211.c. Air Sync remains
+  the fallback. Use bash pipa-dev.sh build-air-batch with xnu/out-batch,
+  then temporary boot air-batch. Same Air canvas and CA probe as Sync.
+  Packed delta interpolation, refresh counter crossings around the copy,
+  4x longer timer interval once dark, net current veto on the charge flag,
+  classic/LE/ACL counters and PCM sink presence. Wi-Fi reports a lost
+  link after 10s of silence plus repeat loss 2–30s apart. Verify actual
+  reassociation, wake, battery and UI in one capture. Counter crossings
+  cannot directly establish tearing. No new display register writes.
+  Local tools/pipa-batch-test.py passed charge flags, Wi-Fi cases and
+  16,777,216 interpolation comparisons. Local clang syntax passed all
+  four patched XNU translation units against the 51807067718 tree.
+  CI passed attempt 1, kernel checksum OK. Local build log at
+  /tmp/pipa-next/build.log. Image SHA256
+  19612acc2aafa1dd33d46bfcbbd614119642151dd8685bc3788a0c548d9ad8cb.
+  Verified Android header, shim, payload, all six kernel markers and
+  identical boot args to Air Sync. Temporary fastboot boot returned OKAY
+  on pipa. User confirmed smooth UI, persistent tearing, Safari offline and no
+  audible output. Capture work-ipsw/ipad-log-8MvDHstO/sweetlog.txt
+  flush 579. No SpringBoard/backboardd crashes, one Preferences abort.
+  2020 Metal commits completed. 0/5731 sampled copies crossed a refresh
+  counter despite tearing. Dark timer resumes 2932 and 169403 ms.
+  80 to 78 percent, 33/35 samples net discharge, all USB present so no
+  unplug interval captured. One classic connection, disconnect reason 8,
+  ACL tx 198 rx 185. No A2DP proof. PCM sink absent at six starts,
+  12.25s non-silent. IPv4 and default route installed, en0 697 tx
+  1125 rx, no beacon warnings. Safari launched but no connect trace.
+* Local Air Net image built and verified b31902dbb676a84f87b8ca95fda067868043d823a6b74899dae1680f832a0456.
+  Same kernel and CA, net_trace=4096 replaces redundant sweetnull default.
+  Raw private log contains IP and link-layer addresses. Do not publish.
+  USB verified, temporary fastboot boot air-net returned OKAY on pipa.
+  Await UI confirmation and post-test Nura capture. Test Safari early
+  with plain HTTP and HTTPS and compare DNS and TCP counts in report.
+* Read-only tools/pipa-audio-check.sh over USB SSH on Nura confirms
+  ADSP running, MultiMedia1 to TERT_TDM_RX_0 enabled, DAI 56 and codec
+  order PL PR SL SR. AW88261 bus/address, channel and reset GPIO are
+  1/36 PR 0 144, 1/37 SL 1 62, 3/34 PL 2 6, 3/35 SR 3 78 (hex I2C
+  addresses). Firmware awinic/aw88230_2113_pipa.bin, 5232 bytes.
+  Do not use Apollo CS35L41 programming on pipa. Local PC advertises
+  A2DP sink capability. Playback and iPadOS speaker support unverified.
+
+* 2026-12-26: investigate independent subsystems concurrently. Local
+  pipa-dev.sh log calls tools/pipa-report.py. Tested with DBqmK5it and
+  CMF7fxbI. Air Sync has 218 beacon and 218 loss notifications after
+  link up, not proof of 218 disconnects. Both callbacks only print in
+  wifi/lx/src/lx_80211.c. Check actual connectivity and recovery.
+  Nura shows AW88261 at 1-0036, 1-0037, 3-0034 and 3-0035. The two
+  CS35L41s targeted by 0139 differ. Air Sync logs 0.64 s non-silent
+  PCM at the audio sink, unconfirmed at speakers. Battery fell 87 to
+  84% while charging flag stayed set. Compare measured current vs
+  charger state. H4 connection and scan commands do not prove A2DP.
+
+* As of 2026-12-26 the working reference is Air Sync (28bf3d9, CI
+  51807067718). Use bash pipa-dev.sh boot air-sync for temporary boot.
+  Verified backup in shim/out/baselines/air-sync-8405ac7d. Air CA Smooth
+  remains the fallback in shim/out/baselines/air-ca-smooth-c02c4dcb.
+  Earlier tests confirmed touch, Wi-Fi association, Bluetooth pairing
+  and measured battery capacity on the 1540 × 2464 Air canvas.
+* Open: motion artifacts, charging-state consistency, audio, reconnect
+  and sleep. Do not infer support from upstream percentages.
+* Experiment: Air Scale uses patch 0176 on pipa-air-11 (28bf3d9, CI
+  51807067718). The initial run 51806501217 was superseded to pair
+  IOMemoryDescriptor prepare/complete. Use bash pipa-dev.sh build-air-scale
+  with xnu/out-scale/xnu-kernel and the local Vulkan headers in
+  shim/out/vulkan-headers. The userland worker in userland/metal2/probe
+  starts after 12 s and checks a pattern on the tablet before processing
+  full-screen BGRA swaps. Only mode 4 attempts the handoff. A late output
+  is rejected by ticket and CPU bilinear scaling remains the fallback.
+  Check PIPA CA: scale and SWEET FB: Air GPU plus backboardd draw counts.
+* Nura DT and /proc/iomem confirm 35 MiB of splash memory, 0x9c000000
+  through 0x9e2fffff. The adjacent range is system RAM. VIG0/1 drive two
+  900-pixel halves. Mode 4 checks both INTF counters before the panel
+  copy and leaves the pipe addresses alone. True page flips remain off.
+* Host validation: both Intel ARL and NVIDIA RTX 5070 Ti passed exact
+  comparisons of two 1800 × 2880 GPU outputs each. Local compile against
+  the Air Stage XNU build tree passed. The sanitized mock exercised the
+  25 ms timeout, stale results, wrong sizes/tasks and stopped counters.
+  Compared 10 profile argument lists before/after script cleanup.
+* Run 51807067718 attempt 2 succeeded. SHA256SUMS and the Air CA Smooth
+  baseline both verified. Air Scale payload has 602 boot argument bytes,
+  mode 4, pscale.dylib, Bluetooth and SweetMetal2. Fastboot accepted
+  temporary boot at 22:54 Bangkok time with 87% in Nura. Image SHA256
+  cb1de20e14a0216ed357f0d482c2db9bdfef8b82de98ef69dd3d27f9784abb58.
+  The worker and profile are local. Only XNU changes were pushed.
+* **Air Scale failed on hardware. Do not use as the baseline.** Capture
+  work-ipsw/ipad-log-CMF7fxbI/sweetlog.txt, flush 165. The user reported
+  severe UI stalls, spinners, unresponsive touch and working blur. A second
+  Turnip client opened at 12 s. Its self-test and some frames passed, but
+  Metal reported DeviceLost. backboardd crashed twice (SIGSEGV, same PC
+  0x1bee170c0 and fault address 0x308). Both it and SpringBoard launched
+  three times. Counter sync alone does not establish tear-free display.
+  Fastboot accepted the verified air-ca-smooth fallback. The user confirmed
+  touch and UI responsiveness recovered. Keep Air CA Smooth as the baseline.
+  Recovery log work-ipsw/ipad-log-lZjrWvVx (flush 121) showed no DeviceLost
+  or backboardd crash and 1608 completed Metal commits at 120 seconds.
+  Fastboot accepted a temporary boot of air-sync (28bf3d9, 51807067718):
+  mode 4 with pca.dylib, CPU scaling, dual counter wait, no pscale worker.
+  Compare against Air Stage before assigning a cause to the crashes.
+  Check sync/late counters and expect zero GPU scale handoffs while
+  backboardd continues using Metal for composition.
+* Air Sync log work-ipsw/ipad-log-DBqmK5it/sweetlog.txt, flush 1017.
+  One launch each of backboardd and SpringBoard, no DeviceLost or crash
+  entries for either. At 120 s Metal had 203610 draws and 2239 completed
+  commits with zero failures. Last counters showed 14251 syncs, zero late
+  and no secondary Vulkan handoffs. Hardware flips remain disabled.
+  17 active windows (>100 submitted per 10 s) showed 2163/3023 frames,
+  12.72/s and 34.16 ms weighted mean copy. Different workloads vs recovery.
+  User reports smoother motion, normal blur and no more freezes. Tearing
+  seems slightly reduced but remains visible. Block flicker was not
+  separately confirmed. Use this run as the comparison for further tests.
+
+The user confirmed full-screen SpringBoard after a temporary boot of
+`shim/out/pipa-ipad67.img` (iPad6,7, J98aAP, 20H392, cascade touch kernel).
+The 24 GiB image written to the dedicated `iosroot` partition matched its
+SHA-256 on readback. Nura uses the separate userdata partition.
+The UI at 1800 × 2880 @2x looked slightly small.
+
+The first iPadOS log (flush 1854) is in
+`work-ipsw/ipad67-log-yrBkSSaR/sweetlog.txt`. Use grep -a because the log
+contains NUL bytes. Touch produced HID events. The GPU passed its submission
+and fence test. Three 20,840,448-byte frames exceed the 35 MiB reserved in
+`dtb/boot_unpacked/dtb`, so the driver copies frames. The ADT generator
+lists 48 MiB, which also cannot hold three frames. Wi-Fi scanned both bands
+and reported successful association and link up. Bluetooth firmware started
+but the log has no H4 client connection. Display off and on were logged.
+Deep sleep is unverified. The battery reported a static 100% while the
+Nura qcom-battery source reported 75% after reboot. The actual gauge is
+PM8150B on SID 2 and the backlight is KTZ8866.
+
+Branch `pipa-air-11`, commit `487720fc0b63`, XNU run `51731187648`.
+The workflow passed and the downloaded kernel matched SHA256SUMS.
+Fastboot accepted `shim/out/pipa-ipad67-air.img` for temporary boot.
+The user confirmed the Air UI size is comfortable, but text has jagged
+edges. Bluetooth turns on but discovery did not find devices. The local
+air-smooth profile enables bilinear scaling with sweetfb_smooth=1 and the
+same canvas, kernel and Bluetooth bridge. The user confirmed improved text
+clarity. Prefer air-smooth for iPadOS. The 134-flush log in
+`work-ipsw/ipad-log-4C7G1SHw` shows 42–76 ms mean copy times in two active
+10-second windows. Bluetooth H4 connected and sent inquiry and LE scan
+commands, but Settings showed no devices. Nura saw 24 distinct device
+addresses in a 10-second discovery session.
+Patch 0172 uses a 1540 × 2464 @2x canvas scaled by 90/77 on both axes.
+Use `pipa-dev.sh build-air` with the new kernel. The Air and ipad-test
+profiles enable the existing Bluetooth bridge and 10-second frame stats.
+Test with `pipa-dev.sh boot air` or `pipa-dev.sh boot ipad-test` in fastboot.
+The original iPad image is available via `pipa-dev.sh boot ipad`.
+
+Bluetooth diagnostic boot (sweetbt=5, sweetbtdelay=10) in
+`work-ipsw/ipad-log-AMPi0f26/sweetlog.txt`, flush 35. The controller
+reported 42 BLE advertisements in 3 seconds, zero Classic inquiry replies
+in 2.56 seconds, errno 0. This profile powers the radio down after the
+test. Nura also received zero Classic replies with 10.24 s and 2.56 s
+inquiries. Its 8-second LE discovery produced 64 distinct addresses.
+With the workstation discoverable, Nura found it during a 10.24-second
+Classic inquiry. On the normal `air-smooth` boot the user found the same
+workstation in Settings and connected. BlueZ confirmed BR/EDR paired,
+bonded and connected. LE was paired and bonded but idle. Workstation
+discoverability was off at verification. Audio and reconnection after
+a tablet reboot still need testing.
+
+Air Adaptive test plan (pipa-air-11, patches 0173 and 0174). In active
+10-second windows (>100 submitted frames), Air showed 3911/3970 frames
+at 13.20 ms per copy and Air Smooth showed 444/797 at 57.98 ms. These
+are different workloads. Test sweetfb_smooth=2 for faster touch response
+and check that the last frame becomes sharp after the boost ends.
+Use bash pipa-dev.sh build-air-adaptive and boot air-adaptive only after
+checking the kernel artifact. Keep air-smooth as the fallback.
+
+Nura read-only check of PM8150B SID 2 showed both SOC bytes at 0xe8,
+4261 mV and about -4 mA. Its 7.2.4-pipa qcom_fg_get_capacity maps 232
+to 90 via (((232 * 98 + 28) * 33157) >> 23) + 1. Patch 0174 reports 91
+by rounding 232 * 100 / 255. Verify sweetbattery=2 on XNU after boot.
+
+Run 51771079055 attempt 2 (cea2b55, macos-15) passed. The kernel
+checksum matched. Verified the adaptive boot arguments, BT injection
+and embedded payload. Fastboot accepted pipa-ipad67-air-adaptive.img
+for temporary boot with Nura at 90%. User confirmed Home Screen and
+91% in iPadOS, matching the gauge conversion. Changes over time and
+charger state still need verification. Scrolling felt about the same
+as Air Smooth. Capture work-ipsw/ipad-log-auqMEcaN, flush 142, confirms
+adaptive mode enabled. Across ten 10-second windows with >100 submitted
+frames, 1419/1627 reached the panel (14.19/s vs 11.10/s for Air Smooth
+over four windows). Weighted copy mean 23.98 ms, max 128.6 ms, zero
+reported GPU waits. Windows include pauses and refinement redraws.
+Measure fast vs filtered copies separately, especially during inertia
+after touch boost expires. Seven PM8150B samples showed 91%, 4167–4246 mV,
+external=1 charging=1. Nura after reboot showed 90% discharging. Test
+plug/unplug transitions in the same OS before trusting charging status.
+
+Air GPU diagnostic (same cea2b55 kernel, CI 51771079055). In the
+Adaptive log, backboardd started before IOAcceleratorES, initially got
+117 zero matches, then found SweetAccelerator. GPU self-test and fences
+passed but there were no Sweet MTL client opens or MTL2 device lines.
+Software rendering is plausible, not confirmed. Flips are disabled.
+Local bash pipa-dev.sh build-air-gpu / boot air-gpu sets sweetgpudelay=1
+and uses IRQ default 39. The one-shot configd run file launches vktest
+after 65 seconds against the installed bundle's Turnip library with
+TU_DARWIN_SERVICE=IOAcceleratorES. Verified 603-byte arguments, embedded
+files and image. Fastboot accepted temporary boot. Check SWEET MTL opens
+by process (distinguish vktest from backboardd), MTL2[, PASS/FAIL,
+run file, exec backboardd, and active frame stats on return to Nura.
+
+Air GPU results, work-ipsw/ipad-log-5acuISZp/sweetlog.txt (flush 276).
+User reports smoother UI and fewer glitches. IOAcceleratorES published
+at line 773 before exec backboardd at 2435. Zero failed IOAcceleratorES
+matches vs 117 before. vktest ALL PASS at 9254, including 1 MB copy,
+65536 compute results and a verified 256x256 draw on Turnip Adreno 650.
+Both GPU opens came from vktest. No MTL2 device log or backboardd open.
+Next isolate Metal device creation and plugin loading in backboardd.
+16 active 10-second windows (>100 submitted) showed 2058/2600 frames,
+12.86/s and weighted mean copy 33.52 ms. Different activity and duration
+preclude an FPS improvement claim. Battery readings changed from 91%
+to 90% during the boot while charging=1. Check status against current.
+
+Air Metal test, same cea2b55 kernel (51771079055). HotMetal2.mm logs
+to an existing /var/local/mtl2.log or an opt-in console, so absent MTL2
+lines alone cannot establish whether the plugin loaded. The local
+build-air-metal and boot air-metal profile replaces vktest with mtlprobe
+(userland/metal2/probe, built with clang + ld64.lld). configd starts it
+once after 35 s. It tries the Metal factory, then direct plugin init if
+needed, then an empty command. It creates the test allowlist and report
+only if absent and removes its own on normal exit. If interrupted, check
+for stale diagnostic files. Mocked factory, direct, failed-load paths
+and preexisting file preservation passed. Verified payload, 605 boot
+argument bytes, and fastboot accepted temporary boot. Nura showed 89%.
+Inspect mtlprobe, SWEET MTL and MTL2 by process on next log capture.
+A standalone success does not prove CoreAnimation uses Metal.
+
+Air Metal results in work-ipsw/ipad-log-atyv589S/sweetlog.txt, flush 211,
+lines 6872–6918. mtlprobe got NativeBridgeMetalDevice via the standard
+MTLCreateSystemDefaultDevice path, without direct plugin initialization.
+Turnip Adreno 650 device creation took 275 ms. Queue and command buffer
+created, empty command completed (status 4), result 0. No Metal drawing
+tested yet. Only mtlprobe opened the GPU. backboardd matched SweetAccelerator
+156 times and did not open it. Investigate renderer selection and plugin
+loading in that process. 13 active windows averaged 12.52 displayed frames/s.
+SpringBoard logged 123 nil layer warnings, also present on Air GPU.
+
+Air CA (same cea2b55, run 51771079055): bash pipa-dev.sh build-air-ca
+then boot air-ca. Uses userland/metal2/probe/ca_status.c in the CA bridge
+slot, with no standalone probe and reduced console mirroring. Preserves
+Bluetooth, battery, adaptive scaling and 1 s GPU delay. Mock timing and
+599-byte boot line verified. Search for PIPA CA, SWEET MTL and backboardd.
+At 3, 12 and 25 seconds observe loaded images with RTLD_NOLOAD. After
+the 25 s sample call MTLCreateSystemDefaultDevice once. Observe through
+120 s. No test queue or draw. The frontend reports c commits/failures,
+d completions, p pipelines, x problems, R render passes, D draws and B
+blits. Check whether draws increase while interacting. A GPU open after
+the factory request alone is insufficient. Revert via boot air-adaptive.
+Fastboot confirmed product pipa and accepted the temporary Air CA image
+after a roughly two-minute Nura shutdown. Awaiting device results.
+
+Air CA result work-ipsw/ipad-log-Xgc36v6q/sweetlog.txt flush 124.
+User confirms blur and smoother UI with frequent visual glitches in
+motion. backboardd opened the GPU at lines 1351/1358 and recorded 25166
+draws before our t=25 factory request. At t=120, 119797 draws, 1346
+commits and completions, zero commit failures. Cause of activation vs
+Air Metal still unknown. Keep Air CA as the working Metal baseline.
+Seven >100-frame windows: 1989 submitted, 1143 displayed, 16.33/s,
+28.34 ms weighted copy, 136.4 ms max. Flips disabled, reservation too
+small. Distinguish tearing, scaling changes and layer corruption before
+attributing motion artifacts to a specific cause.
+
+User reports all four: tearing, ghosting, flickering blocks and jagged
+moving text. Fastboot accepted air-ca-smooth, which differs from air-ca
+only in sweetfb_smooth=1 and the 64-byte ADT random seed. Check the live
+Metal counters again, since its activation has not been reproducible yet.
+Branch pipa-air-11 c0f1790, run 51779292983: patch 0175 smooth=3 stages
+full Air BGRA frames in ordinary kernel memory, snapshots before scaling,
+then copies the completed frame to the panel. This is not a synchronized
+flip. Fixed smoothing may cost FPS. Repo validation passed. ASan/UBSan
+host test matched all 3 full frames after simulated source reuse. First
+two CI attempts had no runner. Third submitted. Local stage-watch.sh in
+/tmp/pipa-perf-wRSpZav0 checks SHA and assembles air-stage upon success.
+Check for Air staged snapshot/scale/panel times once booted on hardware.
+
+Air CA Smooth is the preferred visual baseline. User confirms blur works
+and moving text looks sharper. Tearing and block flicker seem reduced,
+with perceived fluidity unchanged or better. Ghosting and frame timings
+still need comparison. Preserved image and verified SHA256SUMS under
+shim/out/baselines/air-ca-smooth-c02c4dcb/. Do not replace this copy.
+
+Air CA Smooth capture work-ipsw/ipad-log-4m6GVKS9/sweetlog.txt flush 103,
+sweetfb_smooth=1. backboardd Metal active before the diagnostic request
+(49449 draws at t=25). At 120 s, 232868 draws, 1847 commits, all complete
+with 0 commit failures. Ten 10-second windows with >100 submitted frames
+showed 1093/2316 frames, 10.93/s, weighted copy 44.59 ms (max 146.4).
+No GPU waits reported. Active windows differ from Air CA, so do not
+interpret averages as a controlled benchmark. Hardware flips remain off.
+
+Air Stage 0175, pipa-air-11 c0f1790. Run 51779292983 attempt 3 succeeded.
+Verified the downloaded kernel SHA256SUMS, Air CA Smooth backup checksum,
+mode 3 arguments and embedded CA, Metal and Bluetooth files. Nura reported
+88%. Fastboot confirmed pipa and accepted temporary boot at 22:15 local.
+Capture work-ipsw/ipad-log-0mJDcsLc/sweetlog.txt flush 78. Blur works.
+User saw similar tearing, block flicker and perceived fluidity. Ghosting
+not reported this time. Mode 3 staged at least 241 frames. At 90 s Metal
+had 138000 draws, 1077 completed commits, zero commit failures. Three
+active windows showed 241/822 frames (8.03/s), mean copy 69.98 ms.
+Only three timing samples (ms, snapshot/scale/panel): 4.16/119.16/4.92,
+1.90/19.00/2.79 and 1.91/19.33/2.37. Hardware flips still disabled.
+Keep Air CA Smooth as baseline. Investigate scaling and display sync
+separately. Do not infer a speed regression from unmatched workloads.
+
 ## Target Hardware Profile: Xiaomi Pad 6 (`pipa`)
 - **SoC:** Qualcomm Snapdragon 870 5G (`SM8250-AC` "kona", 7nm)
 - **CPU:** 1x Cortex-A77 @ 3.20 GHz Prime, 3x Cortex-A77 @ 2.42 GHz Gold, 4x Cortex-A55 @ 1.80 GHz Silver (Kryo 585)

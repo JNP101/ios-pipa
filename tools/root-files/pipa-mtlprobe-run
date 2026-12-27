@@ -1,0 +1,3 @@
+delay 35
+env TU_DARWIN_SERVICE=IOAcceleratorES
+/usr/local/bin/mtlprobe

@@ -1,0 +1,3 @@
+# Requires the existing libsweet-fix and SweetMetal2 bundle from pipa-files-local.
+/usr/local/bin/vktest=sweet-metal2/bin/vktest 0:0:0755
+/private/var/sweet-metal/run=tools/root-files/pipa-vktest-run 0:0:0644
