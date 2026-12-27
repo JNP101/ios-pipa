@@ -1,0 +1,220 @@
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -2223,8 +2223,9 @@
+ 		uint16_t vlvl;
+ 	} gpu_levels[] = {
+ 		{ 0, 0 }, { 305000, 64 }, { 400000, 128 }, { 441600, 144 }, { 490000, 192 }, { 525000, 224 }, { 587000, 256 },
++		{ 670000, 320 },        /* (0185) SM8250-AC (pipa) live DT opp-670000000, optional if gfx.lvl lacks 320 */
+ 	};
+-	const unsigned ngpu = sizeof(gpu_levels) / sizeof(gpu_levels[0]);
++	unsigned ngpu = sizeof(gpu_levels) / sizeof(gpu_levels[0]);
+ 	static uint32_t perf[HFI_PERF_WORDS], bw[HFI_BW_WORDS];
+ 	uint16_t gfx_lvl[16], cx_lvl[16], mx_lvl[16];
+ 	unsigned ngfx = 0, ncx = 0, nmx = 0;
+@@ -2269,12 +2270,17 @@
+ 	perf[1] = ngpu;
+ 	perf[2] = 2;
+ 	for (unsigned i = 0; i < ngpu; ++i) {
+-		perf[3 + 3 * i + 1] = 0xffffffffu;          /* no ACD */
+-		perf[3 + 3 * i + 2] = gpu_levels[i].khz;
+ 		if (!gpu_rail_vote(gpu_levels[i].vlvl, gfx_lvl, ngfx, mx_lvl, nmx, &perf[3 + 3 * i])) {
++			if (i >= 7) {
++				ngpu = i;
++				perf[1] = ngpu;
++				break;
++			}
+ 			printf("SWEET GPU: step 15: gfx.lvl has no level %u\n", gpu_levels[i].vlvl);
+ 			goto collapse;
+ 		}
++		perf[3 + 3 * i + 1] = 0xffffffffu;          /* no ACD */
++		perf[3 + 3 * i + 2] = gpu_levels[i].khz;
+ 		printf("SWEET GPU:   gpu level %u: %u kHz, rail %u -> vote %#x\n", i, gpu_levels[i].khz,
+ 		    gpu_levels[i].vlvl, perf[3 + 3 * i]);
+ 	}
+@@ -2328,8 +2334,10 @@
+ 	/* ---- step 17: a GPU speed, the 3D core powered ---- */
+ 	unsigned level = 1;
+ 	(void)PE_parse_boot_argn("sweetgpulevel", &level, sizeof(level));
+-	if (level < 1 || level >= ngpu)
++	if (level < 1)
+ 		level = 1;
++	if (level >= ngpu)
++		level = ngpu - 1;
+ 	uint32_t perf_vote[4] = { 0, 1, level, 0 };     /* blocking, speed index, bus index 0 */
+ 	printf("SWEET GPU: step 17: ask for %u MHz (level %u), then for the 3D core's power\n",
+ 	    gpu_levels[level].khz / 1000, level);
+diff --git a/bsd/dev/sweet_cpufreq.c b/bsd/dev/sweet_cpufreq.c
+--- a/bsd/dev/sweet_cpufreq.c
++++ b/bsd/dev/sweet_cpufreq.c
+@@ -127,7 +127,10 @@
+ 		return;
+ 	}
+ 	nanoseconds_to_absolutetime((uint64_t)(ms ? ms : boost_ms) * NSEC_PER_MSEC, &span);
+-	boost_until = mach_absolute_time() + span;
++	uint64_t until = mach_absolute_time() + span;
++	if (until > boost_until) {
++		boost_until = until;
++	}
+ }
+ static vm_offset_t tsens0;
+ 
+diff --git a/iokit/Kernel/arm/SweetGPU.cpp b/iokit/Kernel/arm/SweetGPU.cpp
+--- a/iokit/Kernel/arm/SweetGPU.cpp
++++ b/iokit/Kernel/arm/SweetGPU.cpp
+@@ -480,7 +480,8 @@
+ bool sweet_gpu_blit_can_init(void);
+ bool sweet_gpu_blit_setup(const uint64_t flipPA[3], uint32_t flipStride, uint32_t height);
+ bool sweet_gpu_blit_scale(SweetSurface *src, uint64_t srcOff, uint32_t srcW, uint32_t srcH,
+-    uint32_t srcRow, int dstIdx, uint32_t dstW, uint32_t dstH, uint32_t dstRow, uint64_t *waitUs);
++    uint32_t srcRow, int dstIdx, uint32_t dstW, uint32_t dstH, uint32_t dstRow,
++    uint32_t v2Fence, uint64_t *renderUs, uint64_t *blitUs);
+ void sweet_gpu_blit_flush_cache(void);
+ }
+ 
+@@ -596,10 +597,14 @@
+ 
+ bool
+ sweet_gpu_blit_scale(SweetSurface *src, uint64_t srcOff, uint32_t srcW, uint32_t srcH,
+-    uint32_t srcRow, int dstIdx, uint32_t dstW, uint32_t dstH, uint32_t dstRow, uint64_t *waitUs)
++    uint32_t srcRow, int dstIdx, uint32_t dstW, uint32_t dstH, uint32_t dstRow,
++    uint32_t v2Fence, uint64_t *renderUs, uint64_t *blitUs)
+ {
+-	if (waitUs != NULL) {
+-		*waitUs = 0;
++	if (renderUs != NULL) {
++		*renderUs = 0;
++	}
++	if (blitUs != NULL) {
++		*blitUs = 0;
+ 	}
+ 	if (gGPULock == NULL || src == NULL || src->memory == NULL || dstIdx < 0 || dstIdx >= 3 ||
+ 	    srcW == 0 || srcH == 0 || dstW == 0 || dstH == 0 ||
+@@ -717,16 +722,44 @@
+ 		}
+ 	}
+ 	gBlitSrc[hit].lastFence = fence;
+-	bool done = gpuWait(fence, 250);
++	/* Poll at 100 us granularity (unlocking gGPULock during sleep) and split Turnip render vs 2D blit time. */
++	uint64_t renderDoneAt = (v2Fence == 0 || sweet_gpu_done(v2Fence)) ? t0 : 0;
++	uint64_t patience = 0;
++	nanoseconds_to_absolutetime(250ull * NSEC_PER_MSEC, &patience);
++	bool done = false;
++	for (;;) {
++		if (renderDoneAt == 0 && sweet_gpu_done(v2Fence)) {
++			renderDoneAt = mach_absolute_time();
++		}
++		if (sweet_gpu_done(fence)) {
++			done = true;
++			break;
++		}
++		if (mach_absolute_time() - t0 >= patience || gGPUStopped) {
++			break;
++		}
++		IOLockUnlock(gGPULock);
++		delay_for_interval(100, NSEC_PER_USEC);
++		IOLockLock(gGPULock);
++	}
+ 	IOLockUnlock(gGPULock);
+ 
+-	uint64_t ns = 0;
+-	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+-	if (waitUs != NULL) {
+-		*waitUs = ns / 1000ull;
++	uint64_t t1 = mach_absolute_time();
++	if (renderDoneAt == 0 || renderDoneAt > t1) {
++		renderDoneAt = t1;
++	}
++	uint64_t rNs = 0, bNs = 0;
++	absolutetime_to_nanoseconds(renderDoneAt - t0, &rNs);
++	absolutetime_to_nanoseconds(t1 - renderDoneAt, &bNs);
++	if (renderUs != NULL) {
++		*renderUs = rNs / 1000ull;
++	}
++	if (blitUs != NULL) {
++		*blitUs = bNs / 1000ull;
+ 	}
+ 	if (!done && gBlitFailLog++ < 16) {
+-		IOLog("SWEET GPU: 2D blit fence %u timed out (%llu us), CPU fallback\n", fence, ns / 1000ull);
++		IOLog("SWEET GPU: 2D blit fence %u timed out (render %llu blit %llu us), CPU fallback\n",
++		    fence, rNs / 1000ull, bNs / 1000ull);
+ 	}
+ 	return done;
+ }
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -126,7 +126,8 @@
+ extern "C" bool sweet_gpu_blit_can_init(void);                                         /* SweetGPU.cpp (0184) */
+ extern "C" bool sweet_gpu_blit_setup(const uint64_t flipPA[3], uint32_t flipStride, uint32_t height);
+ extern "C" bool sweet_gpu_blit_scale(SweetSurface *src, uint64_t srcOff, uint32_t srcW, uint32_t srcH,
+-    uint32_t srcRow, int dstIdx, uint32_t dstW, uint32_t dstH, uint32_t dstRow, uint64_t *waitUs);
++    uint32_t srcRow, int dstIdx, uint32_t dstW, uint32_t dstH, uint32_t dstRow,
++    uint32_t v2Fence, uint64_t *renderUs, uint64_t *blitUs);
+ extern "C" void sweet_gpu_blit_flush_cache(void);
+ extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+ extern "C" bool apollo_backlight_fade(bool on, bool wait);      /* bsd/dev/sweet_backlight.c (xnu 0151) */
+@@ -328,6 +329,7 @@
+ 	uint32_t      fStatGPU;
+ 	int           fGpuBlitState;            /* (0184) 0 untried, 1 ready, -1 disabled/failed */
+ 	uint32_t      fGpuBlitFlips;
++	uint64_t      fLastSwapAbs, fAnimBoostGapAbs;   /* (0185) smart animation-only CPU boost */
+ 	void settleFlip(void);
+ 	IOReturn scan(void *request);
+ 	uint32_t      fStatFlips, fStatFlipWaits;
+@@ -596,6 +598,8 @@
+ 	fFlipCount = fPixels != 0 ? sweet_flip_init(fPhys, fRowBytes, fHeight, &fFlipStride, fFlipPA, fFlipVA) : 0;
+ 	fGpuBlitState = 0;
+ 	fGpuBlitFlips = 0;
++	fLastSwapAbs = 0;
++	nanoseconds_to_absolutetime(45ull * NSEC_PER_MSEC, &fAnimBoostGapAbs);
+ 	/* 0175/0181: Air snapshot + 4-core parallel bilinear scaler (both flip and non-flip paths). */
+ 	fAirScratch = NULL;
+ 	fAirSnap = NULL;
+@@ -1526,6 +1530,8 @@
+ AppleCLCD::swap(const uint8_t *rec, task_t producer)
+ {
+ 	uint32_t v2Fence = sweet_gpu_v2_task_fence(producer);
++	uint64_t now = mach_absolute_time();
++	bool animBoost = false;
+ 	IOLockLock(fLock);
+ 	fScalePending = producer;
+ 	fPendingV2Fence = v2Fence;
+@@ -1535,8 +1541,17 @@
+ 	if (fFlushTicks == 1 && !fPowerOff) {
+ 		fPresentWanted = true;
+ 		IOLockWakeup(fLock, &fPresentWanted, true);
++		if (fLastSwapAbs != 0 && now - fLastSwapAbs < fAnimBoostGapAbs) {
++			animBoost = true;
++		}
+ 	}
++	fLastSwapAbs = now;
+ 	IOLockUnlock(fLock);
++	if (animBoost) {
++		/* (0185) Keep Gold/Prime at full speed during continuous UI animations (>= 22 FPS),
++		 * while letting idle screens and 10 Hz cursors drop immediately to low clocks. */
++		sweet_cpufreq_boost(80);
++	}
+ 	if ((++sweet_fb_swap_count % 1000) == 0) {
+ 		IOLog("SWEET FB: %llu swaps\n", sweet_fb_swap_count);
+ 	}
+@@ -1842,15 +1857,15 @@
+ 								fGpuBlitState = sweet_gpu_blit_setup(fFlipPA, fFlipStride, fHeight) ? 1 : -1;
+ 							}
+ 							if (fGpuBlitState == 1) {
+-								uint64_t blitUs = 0;
++								uint64_t renderUs = 0, blitUs = 0;
+ 								if (sweet_gpu_blit_scale(s, start, fLogicalW, fLogicalH, row,
+-								    target, fWidth, fHeight, fFlipStride, &blitUs)) {
++								    target, fWidth, fHeight, fFlipStride, v2Fence, &renderUs, &blitUs)) {
+ 									if (gpuBlitUsed != NULL) {
+ 										*gpuBlitUsed = true;
+ 									}
+ 									if ((fGpuBlitFlips++ % 60) == 0) {
+-										IOLog("SWEET FB: Air gpu2d %u wait %llu us races %u v2waits %u\n",
+-										    fGpuBlitFlips, blitUs, fSnapRaces, fStatV2Waits);
++										IOLog("SWEET FB: Air gpu2d %u render %llu blit %llu us races %u v2waits %u\n",
++										    fGpuBlitFlips, renderUs, blitUs, fSnapRaces, fStatV2Waits);
+ 									}
+ 									s->release();
+ 									continue;
