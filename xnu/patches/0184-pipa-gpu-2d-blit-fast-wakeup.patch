@@ -1,0 +1,793 @@
+diff --git a/bsd/dev/sweet_display.c b/bsd/dev/sweet_display.c
+--- a/bsd/dev/sweet_display.c
++++ b/bsd/dev/sweet_display.c
+@@ -251,7 +251,10 @@
+ 			printf("SWEET FLIP: pipa_flip requires highmem (kernel at %#llx): no flips\n", kphys);
+ 			return 0;
+ 		}
+-		use_stride = stride;
++		/* (0184) 64-byte aligned stride (7232 = 113 * 64) for Adreno 650 2D blitter (RB_A2D_DEST_BUFFER_PITCH).
++		 * 7232 * 2880 = 20,828,160 -> round_page = 20,840,448 (0x13e0000), fits both cont_splash (0x2300000)
++		 * and PIPA_FLIP_PA2 - PIPA_FLIP_PA1 (0x1500000). */
++		use_stride = gpu_stride;
+ 		bytes = ((uint64_t)use_stride * height + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1);
+ 		if (bytes > DISPLAY_RESERVED_SIZE || bytes > (PIPA_FLIP_PA2 - PIPA_FLIP_PA1)) {
+ 			printf("SWEET FLIP: pipa frame of %llu bytes does not fit: no flips\n", bytes);
+@@ -316,12 +319,14 @@
+ 			*first = 0;
+ 			*last = 0;
+ 		}
+-		/* Copy live frame 0 into frame 1 and verify one hardware VSYNC latch and return. */
+-		volatile uint64_t *dst = (volatile uint64_t *)va[1];
+-		const volatile uint64_t *src = (const volatile uint64_t *)va[0];
+-		uint64_t nwords = bytes / 8;
+-		for (uint64_t w = 0; w < nwords; w++) {
+-			dst[w] = src[w];
++		/* Copy live frame 0 (boot stride) into frame 1 (use_stride) row-by-row and verify VSYNC latch. */
++		uint64_t row_words = stride / 8;
++		for (uint32_t y = 0; y < height; y++) {
++			const volatile uint64_t *src = (const volatile uint64_t *)(va[0] + (uint64_t)y * stride);
++			volatile uint64_t *dst = (volatile uint64_t *)(va[1] + (uint64_t)y * use_stride);
++			for (uint64_t w = 0; w < row_words; w++) {
++				dst[w] = src[w];
++			}
+ 		}
+ 		__asm__ volatile ("dsb sy" : : : "memory");
+ 		uint32_t f0 = intf != 0 ? rd(intf + INTF_FRAME_COUNT) : 0;
+@@ -329,11 +334,11 @@
+ 		int us1 = flip_wait_latch(30000);
+ 		if (us1 < 0) {
+ 			uint32_t fl = rd(ctl_base[ctl_driving] + CTL_FLUSH);
+-			flip_write_pipes(pa[0], use_stride);
++			flip_write_pipes(pa[0], stride);
+ 			printf("SWEET FLIP: pipa self-test did not latch (flush=%#x want=%#x): no flips\n", fl, flip_bit);
+ 			return 0;
+ 		}
+-		flip_write_pipes(pa[0], use_stride);
++		flip_write_pipes(pa[0], stride);
+ 		int us2 = flip_wait_latch(30000);
+ 		uint32_t f1 = intf != 0 ? rd(intf + INTF_FRAME_COUNT) : 0;
+ 		if (us2 < 0) {
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -393,7 +393,12 @@
+ #define RM6_BLIT2DSCALE       12u           /* CP_SET_MARKER mode: 2D blits follow */
+ #define EVENT_FLUSH_COLOR_TS  0x1du         /* PC_CCU_FLUSH_COLOR_TS */
+ #define EVENT_CACHE_FLUSH_TS  0x04u
++#define EVENT_CACHE_INVALIDATE 0x31u        /* A6XX UCHE/TPL1 invalidate */
+ #define REG_GRAS_2D_BLIT_CNTL 0x8400u
++#define REG_GRAS_2D_SRC_XMIN  0x8401u
++#define REG_GRAS_2D_SRC_XMAX  0x8402u
++#define REG_GRAS_2D_SRC_YMIN  0x8403u
++#define REG_GRAS_2D_SRC_YMAX  0x8404u
+ #define REG_GRAS_2D_DST_TL    0x8405u
+ #define REG_GRAS_2D_DST_BR    0x8406u
+ #define REG_RB_2D_BLIT_CNTL   0x8c00u
+@@ -404,8 +409,16 @@
+ #define REG_RB_2D_SOLID_C0    0x8c2cu
+ #define REG_RB_CCU_CNTL       0x8e07u
+ #define REG_SP_2D_DST_FORMAT  0xacc0u
++#define REG_TPL1_2D_SRC_INFO  0xb4c0u
++#define REG_TPL1_2D_SRC_SIZE  0xb4c1u
++#define REG_TPL1_2D_SRC_BASE  0xb4c2u
++#define REG_TPL1_2D_SRC_PITCH 0xb4c4u
+ #define FMT6_8_8_8_8_UNORM    0x30u
+ #define BLIT_SOLID_8888       ((1u << 7) | (FMT6_8_8_8_8_UNORM << 8) | (0xfu << 20) | (0x10u << 24))
++#define BLIT_SCALE_8888       ((FMT6_8_8_8_8_UNORM << 8) | (0xfu << 20))
++#define SP_2D_OUT_8888        ((FMT6_8_8_8_8_UNORM << 3) | (0xfu << 12))
++#define SRC_8888_LINEAR_FILT  (FMT6_8_8_8_8_UNORM | (1u << 16) | (1u << 20) | (1u << 22))
++#define DST_8888_LINEAR       FMT6_8_8_8_8_UNORM
+ #define DST_BGRA_LINEAR       (FMT6_8_8_8_8_UNORM | (1u << 10))   /* blue first in memory, as the panel's */
+ #define CCU_CNTL_BYPASS       0x18000000u   /* color offset = 3 CCUs x 64 KiB (Mesa a650 num_ccu 3), sysmem */
+ #define CORE_SCRATCH_VA       0x01200000u
+@@ -1049,6 +1062,9 @@
+ #define KEPT_VA_SIZE          0xe0000000ull
+ #define KEPT_VA_GRANULE       0x10000ull
+ #define KEPT_FENCE_AT         0x40u           /* in the scratch page of step 21 */
++#define KEPT_BLIT_FLUSH_AT    0xc0u           /* distinct cache line for 2D blit PC_CCU_FLUSH_COLOR_TS */
++#define KEPT_BLIT_SLOTS       16u
++#define KEPT_BLIT_SLOT_BYTES  256u
+ #define KEPT_FREE_RUNS        1024
+ #define CP_INDIRECT_BUFFER    0x3fu           /* CP_INDIRECT_BUFFER_PFE */
+ #define EVENT_CCU_INVALIDATE_DEPTH 0x18u
+@@ -1067,6 +1083,11 @@
+ void sweet_gpu_unmap(uint64_t address, uint64_t size);
+ void sweet_gpu_to_memory(void *start, uint64_t size);
+ uint32_t sweet_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count);
++uint32_t sweet_gpu_blit_emit(uint32_t *ib, uint64_t src_iova, uint32_t src_w, uint32_t src_h, uint32_t src_pitch,
++    uint64_t dst_iova, uint32_t dst_w, uint32_t dst_h, uint32_t dst_pitch);
++uint32_t sweet_gpu_blit_submit(uint64_t src_iova, uint32_t src_w, uint32_t src_h, uint32_t src_pitch,
++    uint64_t dst_iova, uint32_t dst_w, uint32_t dst_h, uint32_t dst_pitch);
++bool sweet_gpu_blit_self_test(void);
+ bool sweet_gpu_done(uint32_t fence);
+ uint32_t sweet_gpu_last(void);
+ void sweet_gpu_report(const char *why);
+@@ -1335,6 +1356,224 @@
+ }
+ 
+ /*
++ * (xnu 0184) In-kernel Adreno 650 2D hardware bilinear blitter (CP_BLIT / RM6_BLIT2DSCALE):
++ * linear 8888 -> linear 8888 (identical byte order src & dst, WZYX=0 on both so all 4 bytes
++ * interpolate 1:1 with bilinear filter). Submitted through sweet_gpu_submit() on the single
++ * GPU FIFO ring so it serializes automatically behind Turnip renders.
++ */
++static inline uint32_t
++pm4_type7(uint32_t op, uint32_t cnt)
++{
++	return (7u << 28) | (cnt & 0x7fffu) | (gpu_parity(cnt & 0x7fffu) << 15) |
++	    ((op & 0x7fu) << 16) | (gpu_parity(op & 0x7fu) << 23);
++}
++
++static inline uint32_t
++pm4_type4(uint32_t reg, uint32_t cnt)
++{
++	return (4u << 28) | (cnt & 0x7fu) | (gpu_parity(cnt & 0x7fu) << 7) |
++	    ((reg & 0x7ffffu) << 8) | (gpu_parity(reg & 0x7ffffu) << 27);
++}
++
++uint32_t
++sweet_gpu_blit_emit(uint32_t *ib, uint64_t src_iova, uint32_t src_w, uint32_t src_h, uint32_t src_pitch,
++    uint64_t dst_iova, uint32_t dst_w, uint32_t dst_h, uint32_t dst_pitch)
++{
++	uint32_t n = 0;
++
++	/* Invalidate UCHE/TPL1 so fresh rendered pixels are sampled; WFI before RB_CCU_CNTL. */
++	ib[n++] = pm4_type7(CP_EVENT_WRITE, 1);
++	ib[n++] = EVENT_CACHE_INVALIDATE;
++	ib[n++] = pm4_type7(CP_WAIT_FOR_IDLE, 0);
++
++	ib[n++] = pm4_type7(CP_SET_MARKER, 1);
++	ib[n++] = RM6_BLIT2DSCALE;
++	ib[n++] = pm4_type4(REG_RB_CCU_CNTL, 1);
++	ib[n++] = CCU_CNTL_BYPASS;
++
++	/* RB_A2D_BLT_CNTL (0x8c00) + RB_A2D_PIXEL_CNTL (0x8c01) */
++	ib[n++] = pm4_type4(REG_RB_2D_BLIT_CNTL, 2);
++	ib[n++] = BLIT_SCALE_8888;
++	ib[n++] = 0;
++
++	/* GRAS_A2D_BLT_CNTL (0x8400) .. GRAS_A2D_DEST_BR (0x8406) */
++	ib[n++] = pm4_type4(REG_GRAS_2D_BLIT_CNTL, 7);
++	ib[n++] = BLIT_SCALE_8888;
++	ib[n++] = 0;
++	ib[n++] = (src_w - 1u) << 8;
++	ib[n++] = 0;
++	ib[n++] = (src_h - 1u) << 8;
++	ib[n++] = 0;
++	ib[n++] = (dst_w - 1u) | ((dst_h - 1u) << 16);
++
++	/* SP_A2D_OUTPUT_INFO (0xacc0) */
++	ib[n++] = pm4_type4(REG_SP_2D_DST_FORMAT, 1);
++	ib[n++] = SP_2D_OUT_8888;
++
++	/* TPL1_A2D_SRC_TEXTURE_INFO..PITCH (0xb4c0..0xb4c4) */
++	ib[n++] = pm4_type4(REG_TPL1_2D_SRC_INFO, 5);
++	ib[n++] = SRC_8888_LINEAR_FILT;
++	ib[n++] = (src_w & 0x7fffu) | ((src_h & 0x7fffu) << 15);
++	ib[n++] = (uint32_t)src_iova;
++	ib[n++] = (uint32_t)(src_iova >> 32);
++	ib[n++] = ((src_pitch >> 6) & 0x7fffu) << 9;
++
++	/* RB_A2D_DEST_BUFFER_INFO..PITCH (0x8c17..0x8c1a) */
++	ib[n++] = pm4_type4(REG_RB_2D_DST_INFO, 4);
++	ib[n++] = DST_8888_LINEAR;
++	ib[n++] = (uint32_t)dst_iova;
++	ib[n++] = (uint32_t)(dst_iova >> 32);
++	ib[n++] = (dst_pitch >> 6) & 0xffffu;
++
++	ib[n++] = pm4_type7(CP_WAIT_FOR_IDLE, 0);
++	ib[n++] = pm4_type7(CP_BLIT, 1);
++	ib[n++] = CP_BLIT_OP_SCALE;
++
++	/* Flush CCU color writes out to DRAM before sweet_gpu_submit's CACHE_FLUSH_TS fence. */
++	ib[n++] = pm4_type7(CP_EVENT_WRITE, 4);
++	ib[n++] = EVENT_FLUSH_COLOR_TS;
++	ib[n++] = CORE_SCRATCH_VA + KEPT_BLIT_FLUSH_AT;
++	ib[n++] = 0;
++	ib[n++] = 0x2d2d2d2du;
++	ib[n++] = pm4_type7(CP_WAIT_FOR_IDLE, 0);
++
++	return n;
++}
++
++static vm_offset_t kept_blit_ib_mem;
++static uint64_t kept_blit_ib_va;
++static uint32_t kept_blit_slot;
++
++/* Called with gGPULock held. Returns fence > 0, or 0 on error/full ring. */
++uint32_t
++sweet_gpu_blit_submit(uint64_t src_iova, uint32_t src_w, uint32_t src_h, uint32_t src_pitch,
++    uint64_t dst_iova, uint32_t dst_w, uint32_t dst_h, uint32_t dst_pitch)
++{
++	if (!kept.on || src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 ||
++	    src_w > 16384u || src_h > 16384u || dst_w > 16384u || dst_h > 16384u ||
++	    (src_iova & 63ull) != 0 || (dst_iova & 63ull) != 0 ||
++	    (src_pitch & 63u) != 0 || (dst_pitch & 63u) != 0 ||
++	    src_pitch < src_w * 4u || dst_pitch < dst_w * 4u) {
++		return 0;
++	}
++	if (kept_blit_ib_mem == 0) {
++		uint64_t va = sweet_gpu_address(4096);
++		vm_offset_t mem = 0;
++		if (va == 0 || kmem_alloc(kernel_map, &mem, PAGE_SIZE, KMA_KOBJECT | KMA_ZERO | KMA_DATA,
++		    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++			if (va != 0)
++				sweet_gpu_address_free(va, 4096);
++			return 0;
++		}
++		if (!sweet_gpu_map(va, kvtophys(mem), false)) {
++			kmem_free(kernel_map, mem, PAGE_SIZE);
++			sweet_gpu_address_free(va, 4096);
++			return 0;
++		}
++		sweet_gpu_mapped();
++		kept_blit_ib_mem = mem;
++		kept_blit_ib_va = va;
++	}
++	uint32_t off = (kept_blit_slot++ % KEPT_BLIT_SLOTS) * KEPT_BLIT_SLOT_BYTES;
++	uint32_t dwords = sweet_gpu_blit_emit((uint32_t *)(kept_blit_ib_mem + off),
++	    src_iova, src_w, src_h, src_pitch, dst_iova, dst_w, dst_h, dst_pitch);
++	gpu_to_memory(kept_blit_ib_mem + off, (vm_size_t)dwords * 4u);
++	uint64_t addr = kept_blit_ib_va + off;
++	return sweet_gpu_submit(&addr, &dwords, 1);
++}
++
++/* Called with gGPULock held. Verifies 64x64 -> 128x128 bilinear blit corners + seam interpolation. */
++bool
++sweet_gpu_blit_self_test(void)
++{
++	const uint32_t sw = 64u, sh = 64u, spitch = 256u, sbytes = spitch * sh;
++	const uint32_t dw = 128u, dh = 128u, dpitch = 512u, dbytes = dpitch * dh;
++	vm_offset_t smem = 0, dmem = 0;
++	uint64_t sva = 0, dva = 0;
++	bool mapped_s = false, mapped_d = false, done = false, ok = false;
++
++	if (!kept.on)
++		return false;
++	sva = sweet_gpu_address(sbytes);
++	dva = sweet_gpu_address(dbytes);
++	if (sva == 0 || dva == 0 ||
++	    kmem_alloc(kernel_map, &smem, round_page(sbytes), KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS ||
++	    kmem_alloc(kernel_map, &dmem, round_page(dbytes), KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		printf("SWEET GPU: 2D blit self-test: no memory or VA\n");
++		goto cleanup;
++	}
++	uint32_t *spx = (uint32_t *)smem;
++	for (uint32_t y = 0; y < sh; ++y) {
++		for (uint32_t x = 0; x < sw; ++x) {
++			spx[y * sw + x] = (y < 32u)
++			    ? (x < 32u ? 0xffff0000u : 0xff00ff00u)
++			    : (x < 32u ? 0xff0000ffu : 0xffffffffu);
++		}
++	}
++	uint32_t *dpx = (uint32_t *)dmem;
++	for (uint32_t i = 0; i < dw * dh; ++i)
++		dpx[i] = 0xdeadbeefu;
++	gpu_to_memory(smem, sbytes);
++	gpu_to_memory(dmem, dbytes);
++
++	mapped_s = true;
++	for (uint32_t o = 0; o < sbytes && mapped_s; o += 4096u)
++		mapped_s = sweet_gpu_map(sva + o, kvtophys(smem + o), true);
++	mapped_d = mapped_s;
++	for (uint32_t o = 0; o < dbytes && mapped_d; o += 4096u)
++		mapped_d = sweet_gpu_map(dva + o, kvtophys(dmem + o), false);
++	sweet_gpu_mapped();
++	if (!mapped_s || !mapped_d) {
++		printf("SWEET GPU: 2D blit self-test: SMMU map failed\n");
++		goto cleanup;
++	}
++
++	uint32_t fence = sweet_gpu_blit_submit(sva, sw, sh, spitch, dva, dw, dh, dpitch);
++	for (unsigned i = 0; fence != 0 && i < 5000 && !sweet_gpu_done(fence); ++i)
++		delay(100);
++	done = fence != 0 && sweet_gpu_done(fence);
++	gpu_to_memory(dmem, dbytes);
++
++	uint32_t tl = dpx[2u * dw + 2u];
++	uint32_t tr = dpx[2u * dw + 125u];
++	uint32_t bl = dpx[125u * dw + 2u];
++	uint32_t br = dpx[125u * dw + 125u];
++	uint32_t h0 = dpx[2u * dw + 63u], h1 = dpx[2u * dw + 64u];
++	uint32_t v0 = dpx[63u * dw + 2u], v1 = dpx[64u * dw + 2u];
++	bool hblend = ((((h0 >> 16) & 0xffu) > 0x10u && ((h0 >> 16) & 0xffu) < 0xefu &&
++	                ((h0 >> 8) & 0xffu) > 0x10u && ((h0 >> 8) & 0xffu) < 0xefu) ||
++	               (((h1 >> 16) & 0xffu) > 0x10u && ((h1 >> 16) & 0xffu) < 0xefu &&
++	                ((h1 >> 8) & 0xffu) > 0x10u && ((h1 >> 8) & 0xffu) < 0xefu));
++	bool vblend = ((((v0 >> 16) & 0xffu) > 0x10u && ((v0 >> 16) & 0xffu) < 0xefu &&
++	                (v0 & 0xffu) > 0x10u && (v0 & 0xffu) < 0xefu) ||
++	               (((v1 >> 16) & 0xffu) > 0x10u && ((v1 >> 16) & 0xffu) < 0xefu &&
++	                (v1 & 0xffu) > 0x10u && (v1 & 0xffu) < 0xefu));
++	ok = done && tl == 0xffff0000u && tr == 0xff00ff00u && bl == 0xff0000ffu && br == 0xffffffffu && hblend && vblend;
++	printf("SWEET GPU: 2D blit self-test %s (fence %u done=%d tl=%#x tr=%#x bl=%#x br=%#x h=%#x/%#x v=%#x/%#x)\n",
++	    ok ? "PASSED" : "FAILED", fence, (int)done, tl, tr, bl, br, h0, h1, v0, v1);
++	if (!done)
++		sweet_gpu_report("2D blit self-test");
++
++cleanup:
++	/* Only unmap/free if the GPU is not still accessing the test buffers. */
++	if (done || !mapped_d) {
++		if (mapped_d)
++			sweet_gpu_unmap(dva, dbytes);
++		if (mapped_s)
++			sweet_gpu_unmap(sva, sbytes);
++		if (dva != 0)
++			sweet_gpu_address_free(dva, dbytes);
++		if (sva != 0)
++			sweet_gpu_address_free(sva, sbytes);
++		if (dmem != 0)
++			kmem_free(kernel_map, dmem, round_page(dbytes));
++		if (smem != 0)
++			kmem_free(kernel_map, smem, round_page(sbytes));
++	}
++	return ok;
++}
++
++/*
+  * Before programs get the GPU: one command buffer through the same calls the
+  * service makes (an address, pages mapped, an indirect buffer in the ring, the
+  * fence), writing a word into the scratch page.
+diff --git a/iokit/Kernel/arm/SweetGPU.cpp b/iokit/Kernel/arm/SweetGPU.cpp
+--- a/iokit/Kernel/arm/SweetGPU.cpp
++++ b/iokit/Kernel/arm/SweetGPU.cpp
+@@ -60,6 +60,9 @@
+ void sweet_gpu_unmap(uint64_t address, uint64_t size);
+ void sweet_gpu_to_memory(void *start, uint64_t size);
+ uint32_t sweet_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count);
++uint32_t sweet_gpu_blit_submit(uint64_t src_iova, uint32_t src_w, uint32_t src_h, uint32_t src_pitch,
++    uint64_t dst_iova, uint32_t dst_w, uint32_t dst_h, uint32_t dst_pitch);
++bool sweet_gpu_blit_self_test(void);
+ bool sweet_gpu_done(uint32_t fence);
+ uint32_t sweet_gpu_last(void);
+ void sweet_gpu_report(const char *why);
+@@ -468,6 +471,266 @@
+ 	return done ? 0 : ETIMEDOUT;
+ }
+ 
++/*
++ * (xnu 0184) In-kernel Adreno 650 2D hardware bilinear scaling for SweetFramebuffer:
++ * permanently maps the 3 physical flip frames in core_space and LRU-caches up to 4
++ * IOSurface sources (zero per-frame SMMU churn on double/triple-buffered compositor surfaces).
++ */
++extern "C" {
++bool sweet_gpu_blit_can_init(void);
++bool sweet_gpu_blit_setup(const uint64_t flipPA[3], uint32_t flipStride, uint32_t height);
++bool sweet_gpu_blit_scale(SweetSurface *src, uint64_t srcOff, uint32_t srcW, uint32_t srcH,
++    uint32_t srcRow, int dstIdx, uint32_t dstW, uint32_t dstH, uint32_t dstRow, uint64_t *waitUs);
++void sweet_gpu_blit_flush_cache(void);
++}
++
++#define GPU_BLIT_SRC_SLOTS      4
++static bool gBlitReady;
++static uint64_t gBlitDstVA[3];
++static uint64_t gBlitDstBytes;
++static struct {
++	SweetSurface *surface;
++	IOMemoryDescriptor *memory;
++	uint64_t size;
++	uint64_t iova;
++	uint64_t lastUse;
++	uint32_t lastFence;
++} gBlitSrc[GPU_BLIT_SRC_SLOTS];
++static uint64_t gBlitLruTick;
++static uint32_t gBlitFailLog;
++
++bool
++sweet_gpu_blit_can_init(void)
++{
++	return gGPULock != NULL && sweet_gpu_ready() && !gGPUStopped;
++}
++
++bool
++sweet_gpu_blit_setup(const uint64_t flipPA[3], uint32_t flipStride, uint32_t height)
++{
++	uint32_t enabled = 1;
++	(void)PE_parse_boot_argn("pipa_gpu_blit", &enabled, sizeof(enabled));
++	if (!enabled) {
++		IOLog("SWEET GPU: 2D blit disabled (pipa_gpu_blit=0)\n");
++		return false;
++	}
++	if (gGPULock == NULL || !sweet_gpu_ready() || gGPUStopped ||
++	    flipStride == 0 || (flipStride & 63u) != 0 || height == 0) {
++		return false;
++	}
++	uint64_t bytes = round_page_64((uint64_t)flipStride * height);
++	if (bytes == 0 || bytes > GPU_BUFFER_MAX) {
++		return false;
++	}
++
++	IOLockLock(gGPULock);
++	if (gBlitReady) {
++		IOLockUnlock(gGPULock);
++		return true;
++	}
++	if (gGPUStopped || !sweet_gpu_blit_self_test()) {
++		IOLockUnlock(gGPULock);
++		return false;
++	}
++	bool ok = true;
++	for (int i = 0; i < 3 && ok; i++) {
++		if (flipPA[i] == 0 || (flipPA[i] & 4095ull) != 0) {
++			ok = false;
++			break;
++		}
++		gBlitDstVA[i] = sweet_gpu_address(bytes);
++		if (gBlitDstVA[i] == 0) {
++			ok = false;
++			break;
++		}
++		for (uint64_t o = 0; o < bytes && ok; o += 4096ull) {
++			ok = sweet_gpu_map(gBlitDstVA[i] + o, flipPA[i] + o, false);
++		}
++	}
++	if (ok) {
++		sweet_gpu_mapped();
++		gBlitDstBytes = bytes;
++		gBlitReady = true;
++		IOLog("SWEET GPU: 2D blit ready: flip frames at IOVA %#llx, %#llx, %#llx (%llu bytes, stride %u)\n",
++		    gBlitDstVA[0], gBlitDstVA[1], gBlitDstVA[2], bytes, flipStride);
++	} else {
++		for (int i = 0; i < 3; i++) {
++			if (gBlitDstVA[i] != 0) {
++				sweet_gpu_unmap(gBlitDstVA[i], bytes);
++				sweet_gpu_address_free(gBlitDstVA[i], bytes);
++				gBlitDstVA[i] = 0;
++			}
++		}
++		IOLog("SWEET GPU: 2D blit setup failed (cannot map flip frames)\n");
++	}
++	IOLockUnlock(gGPULock);
++	return ok;
++}
++
++void
++sweet_gpu_blit_flush_cache(void)
++{
++	if (gGPULock == NULL) {
++		return;
++	}
++	IOLockLock(gGPULock);
++	for (int i = 0; i < GPU_BLIT_SRC_SLOTS; i++) {
++		if (gBlitSrc[i].surface == NULL) {
++			continue;
++		}
++		if (gBlitSrc[i].lastFence != 0 && !sweet_gpu_done(gBlitSrc[i].lastFence)) {
++			continue;
++		}
++		sweet_gpu_unmap(gBlitSrc[i].iova, gBlitSrc[i].size);
++		sweet_gpu_address_free(gBlitSrc[i].iova, gBlitSrc[i].size);
++		gBlitSrc[i].surface->release();
++		gBlitSrc[i].surface = NULL;
++		gBlitSrc[i].memory = NULL;
++		gBlitSrc[i].size = 0;
++		gBlitSrc[i].iova = 0;
++		gBlitSrc[i].lastUse = 0;
++		gBlitSrc[i].lastFence = 0;
++	}
++	IOLockUnlock(gGPULock);
++}
++
++bool
++sweet_gpu_blit_scale(SweetSurface *src, uint64_t srcOff, uint32_t srcW, uint32_t srcH,
++    uint32_t srcRow, int dstIdx, uint32_t dstW, uint32_t dstH, uint32_t dstRow, uint64_t *waitUs)
++{
++	if (waitUs != NULL) {
++		*waitUs = 0;
++	}
++	if (gGPULock == NULL || src == NULL || src->memory == NULL || dstIdx < 0 || dstIdx >= 3 ||
++	    srcW == 0 || srcH == 0 || dstW == 0 || dstH == 0 ||
++	    (srcOff & 63ull) != 0 || (srcRow & 63u) != 0 || (dstRow & 63u) != 0 ||
++	    srcRow < srcW * 4u || dstRow < dstW * 4u) {
++		return false;
++	}
++	uint64_t memLen = src->memory->getLength();
++	uint64_t needBytes = (uint64_t)(srcH - 1u) * srcRow + (uint64_t)srcW * 4u;
++	uint64_t mapSize = (memLen + 4095ull) & ~4095ull;
++	if (srcOff > memLen || needBytes > memLen - srcOff || mapSize == 0 || mapSize > GPU_BUFFER_MAX) {
++		return false;
++	}
++
++	IOLockLock(gGPULock);
++	if (!gBlitReady || gGPUStopped || gBlitDstVA[dstIdx] == 0 ||
++	    (uint64_t)dstRow * dstH > gBlitDstBytes) {
++		IOLockUnlock(gGPULock);
++		return false;
++	}
++
++	int hit = -1;
++	for (int i = 0; i < GPU_BLIT_SRC_SLOTS; i++) {
++		if (gBlitSrc[i].surface == src && gBlitSrc[i].memory == src->memory && gBlitSrc[i].size == mapSize) {
++			hit = i;
++			break;
++		}
++	}
++	if (hit < 0) {
++		int victim = -1;
++		for (int i = 0; i < GPU_BLIT_SRC_SLOTS; i++) {
++			if (gBlitSrc[i].surface == NULL) {
++				victim = i;
++				break;
++			}
++			if (victim < 0 || gBlitSrc[i].lastUse < gBlitSrc[victim].lastUse) {
++				victim = i;
++			}
++		}
++		if (gBlitSrc[victim].surface != NULL) {
++			if (gBlitSrc[victim].lastFence != 0 && !sweet_gpu_done(gBlitSrc[victim].lastFence)) {
++				if (!gpuWait(gBlitSrc[victim].lastFence, 250)) {
++					IOLockUnlock(gGPULock);
++					return false;
++				}
++			}
++			if (gGPUStopped) {
++				IOLockUnlock(gGPULock);
++				return false;
++			}
++			if (gBlitSrc[victim].surface != NULL) {
++				sweet_gpu_unmap(gBlitSrc[victim].iova, gBlitSrc[victim].size);
++				sweet_gpu_address_free(gBlitSrc[victim].iova, gBlitSrc[victim].size);
++				gBlitSrc[victim].surface->release();
++				gBlitSrc[victim].surface = NULL;
++				gBlitSrc[victim].memory = NULL;
++				gBlitSrc[victim].size = 0;
++				gBlitSrc[victim].iova = 0;
++				gBlitSrc[victim].lastUse = 0;
++				gBlitSrc[victim].lastFence = 0;
++			}
++		}
++		uint64_t iova = sweet_gpu_address(mapSize);
++		if (iova == 0) {
++			IOLockUnlock(gGPULock);
++			return false;
++		}
++		bool mapped = true;
++		for (uint64_t o = 0; o < mapSize && mapped; ) {
++			IOByteCount segLen = 0;
++			addr64_t phys = src->memory->getPhysicalSegment(o, &segLen, kIOMemoryMapperNone);
++			uint64_t chunk = (uint64_t)segLen & ~4095ull;
++			if (phys == 0 || chunk == 0) {
++				mapped = false;
++				break;
++			}
++			if (chunk > mapSize - o) {
++				chunk = mapSize - o;
++			}
++			for (uint64_t k = 0; k < chunk && mapped; k += 4096ull) {
++				mapped = sweet_gpu_map(iova + o + k, phys + k, true);
++			}
++			o += chunk;
++		}
++		sweet_gpu_mapped();
++		if (!mapped) {
++			sweet_gpu_unmap(iova, mapSize);
++			sweet_gpu_address_free(iova, mapSize);
++			IOLockUnlock(gGPULock);
++			return false;
++		}
++		src->retain();
++		gBlitSrc[victim].surface = src;
++		gBlitSrc[victim].memory = src->memory;
++		gBlitSrc[victim].size = mapSize;
++		gBlitSrc[victim].iova = iova;
++		gBlitSrc[victim].lastFence = 0;
++		hit = victim;
++	}
++	gBlitSrc[hit].lastUse = ++gBlitLruTick;
++
++	uint64_t t0 = mach_absolute_time();
++	uint32_t fence = sweet_gpu_blit_submit(gBlitSrc[hit].iova + srcOff, srcW, srcH, srcRow,
++	    gBlitDstVA[dstIdx], dstW, dstH, dstRow);
++	if (fence == 0) {
++		sweet_gpu_report("the ring stays full (2D blit)");
++		if (sweet_gpu_recover()) {
++			fence = sweet_gpu_blit_submit(gBlitSrc[hit].iova + srcOff, srcW, srcH, srcRow,
++			    gBlitDstVA[dstIdx], dstW, dstH, dstRow);
++		}
++		if (fence == 0) {
++			gGPUStopped = true;
++			IOLockUnlock(gGPULock);
++			return false;
++		}
++	}
++	gBlitSrc[hit].lastFence = fence;
++	bool done = gpuWait(fence, 250);
++	IOLockUnlock(gGPULock);
++
++	uint64_t ns = 0;
++	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++	if (waitUs != NULL) {
++		*waitUs = ns / 1000ull;
++	}
++	if (!done && gBlitFailLog++ < 16) {
++		IOLog("SWEET GPU: 2D blit fence %u timed out (%llu us), CPU fallback\n", fence, ns / 1000ull);
++	}
++	return done;
++}
++
+ /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
+ 
+ struct gpu_buffer {
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -122,6 +122,12 @@
+ extern "C" void sweet_gpu_to_memory(void *start, uint64_t size);                       /* sweet_gpu.c */
+ extern "C" uint32_t sweet_gpu_v2_task_fence(void *task);                               /* SweetGPU.cpp */
+ extern "C" bool sweet_gpu_v2_fence_ready(uint32_t fence);                              /* SweetGPU.cpp */
++extern "C" int sweet_gpu_v2_wait(uint32_t fence, uint64_t timeout_ns);                 /* SweetGPU.cpp */
++extern "C" bool sweet_gpu_blit_can_init(void);                                         /* SweetGPU.cpp (0184) */
++extern "C" bool sweet_gpu_blit_setup(const uint64_t flipPA[3], uint32_t flipStride, uint32_t height);
++extern "C" bool sweet_gpu_blit_scale(SweetSurface *src, uint64_t srcOff, uint32_t srcW, uint32_t srcH,
++    uint32_t srcRow, int dstIdx, uint32_t dstW, uint32_t dstH, uint32_t dstRow, uint64_t *waitUs);
++extern "C" void sweet_gpu_blit_flush_cache(void);
+ extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+ extern "C" bool apollo_backlight_fade(bool on, bool wait);      /* bsd/dev/sweet_backlight.c (xnu 0151) */
+ extern "C" void apollo_backlight_brightness(uint32_t value, uint32_t ms);       /* (xnu 0154) */
+@@ -320,6 +326,8 @@
+ 	uint32_t      fFlipMark[3], fFlipSeq[3], fScanSeq;
+ 	bool          fScanReady;
+ 	uint32_t      fStatGPU;
++	int           fGpuBlitState;            /* (0184) 0 untried, 1 ready, -1 disabled/failed */
++	uint32_t      fGpuBlitFlips;
+ 	void settleFlip(void);
+ 	IOReturn scan(void *request);
+ 	uint32_t      fStatFlips, fStatFlipWaits;
+@@ -328,7 +336,8 @@
+ 	void addClient(IOMobileFramebufferUserClient *client);
+ 	void removeClient(IOMobileFramebufferUserClient *client);
+ 	void swap(const uint8_t *rec, task_t producer);
+-	bool present(const uint8_t *rec, bool smooth, uint32_t v2Fence, task_t producer);
++	bool present(const uint8_t *rec, bool smooth, uint32_t v2Fence, task_t producer,
++	    int target, bool *gpuBlitUsed);
+ 	bool coversDisplay(const uint8_t *rec);         /* (0156) */
+ 	void presentSmooth(uint64_t base, uint64_t row, int32_t sx, int32_t w, int32_t dy, int32_t h,
+ 	    uint32_t px0, uint32_t px1, uint32_t py0, uint32_t py1);     /* (0155) */
+@@ -585,6 +594,8 @@
+ 	fFlipFront = 0;
+ 	fFlipPending = -1;
+ 	fFlipCount = fPixels != 0 ? sweet_flip_init(fPhys, fRowBytes, fHeight, &fFlipStride, fFlipPA, fFlipVA) : 0;
++	fGpuBlitState = 0;
++	fGpuBlitFlips = 0;
+ 	/* 0175/0181: Air snapshot + 4-core parallel bilinear scaler (both flip and non-flip paths). */
+ 	fAirScratch = NULL;
+ 	fAirSnap = NULL;
+@@ -869,6 +880,7 @@
+ 					}
+ 				}
+ 			}
++			sweet_gpu_blit_flush_cache();
+ 			IOLockLock(fLock);
+ 			sweet_display_dark = fPowerOff ? 1 : 0;        /* (0155) */
+ 			continue;
+@@ -896,8 +908,11 @@
+ 		}
+ 		fDirty = false;
+ 		IOLockUnlock(fLock);
+-		/* (0183) Check Turnip GPU fence before claiming a flip frame or entering present(). */
+-		if (recV2Fence != 0 && !sweet_gpu_v2_fence_ready(recV2Fence)) {
++		bool fullCover = fFlipCount == 3 && coversDisplay(rec);
++		/* (0184) When hardware 2D blit is eligible, GPU FIFO serializes Turnip render -> 2D blit
++		 * without CPU fence spinning. Otherwise keep 0183's pre-present fence gate. */
++		bool gpuBlitCandidate = fullCover && fGpuBlitState >= 0 && recV2Fence != 0 && fAirSnap != NULL;
++		if (!gpuBlitCandidate && recV2Fence != 0 && !sweet_gpu_v2_fence_ready(recV2Fence)) {
+ 			if (++fV2BusyRetries < 350) {
+ 				IODelay(300);
+ 				IOLockLock(fLock);
+@@ -920,7 +935,7 @@
+ 		 * to be (the last flip settled first: at most a refresh); else the scanned one, as before.
+ 		 */
+ 		int target = -1, gpuFrame = -1;
+-		if (fFlipCount == 3 && coversDisplay(rec)) {
++		if (fullCover) {
+ 			/* (xnu 0159) a frame the GPU has already scaled this swap's picture into: its only layer is that surface */
+ 			uint32_t mask = get32(rec, 0x104), layer0 = (mask & 1u) ? get32(rec, 0x54) : 0, newest = 0;
+ 			bool only0 = layer0 != 0;
+@@ -972,6 +987,7 @@
+ 			}
+ 		}
+ 		bool shown;
++		bool gpuBlitUsed = false;
+ 		bool fast = fAdaptive && sweet_touch_boost_active();
+ 		if (gpuFrame >= 0) {
+ 			/* (0159) nothing to copy: once the GPU has finished drawing the frame, it is flipped to */
+@@ -979,7 +995,7 @@
+ 		} else {
+ 			fDraw = target >= 0 ? fFlipVA[target] : fFlipCount ? fFlipVA[fFlipPending >= 0 ? fFlipPending : fFlipFront] : fPixels;
+ 			fDrawRow = target >= 0 || (fFlipCount && fFlipPending >= 0) ? fFlipStride : fFlipCount ? fFrontStride : fRowBytes;
+-			shown = present(rec, fSmooth && !fast, recV2Fence, producer);
++			shown = present(rec, fSmooth && !fast, recV2Fence, producer, target, &gpuBlitUsed);
+ 		}
+ 		int flipTo = gpuFrame >= 0 ? gpuFrame : target;
+ 		if (flipTo >= 0) {
+@@ -1001,6 +1017,8 @@
+ 									}
+ 								}
+ 								fStatGPU++;
++							} else if (gpuBlitUsed) {
++								fStatGPU++;
+ 							}
+ 						}
+ 						fFlipOwner[flipTo] = SWEET_SCAN_FREE;
+@@ -1514,6 +1532,10 @@
+ 	memcpy(fPending, rec, SWEET_FB_SWAP_REC_SIZE);
+ 	fDirty = true;
+ 	fStatSwaps++;                   /* (xnu 0148) */
++	if (fFlushTicks == 1 && !fPowerOff) {
++		fPresentWanted = true;
++		IOLockWakeup(fLock, &fPresentWanted, true);
++	}
+ 	IOLockUnlock(fLock);
+ 	if ((++sweet_fb_swap_count % 1000) == 0) {
+ 		IOLog("SWEET FB: %llu swaps\n", sweet_fb_swap_count);
+@@ -1662,9 +1684,13 @@
+ 
+ /* false: not shown, a surface of the frame is still being drawn by the GPU (SweetGPU.cpp / SweetAccelerator.cpp) */
+ bool
+-AppleCLCD::present(const uint8_t *rec, bool smooth, uint32_t v2Fence, task_t producer)
++AppleCLCD::present(const uint8_t *rec, bool smooth, uint32_t v2Fence, task_t producer,
++    int target, bool *gpuBlitUsed)
+ {
+ 	uint32_t mask = get32(rec, 0x104);
++	if (gpuBlitUsed != NULL) {
++		*gpuBlitUsed = false;
++	}
+ 
+ 	for (uint32_t layer = 0; layer < SWEET_FB_LAYERS; layer++) {
+ 		uint32_t id = get32(rec, 0x54 + 4 * layer);
+@@ -1809,6 +1835,32 @@
+ 					    s->pixelFormat == SWEET_FB_FORMAT_BGRA && s->planeCount <= 1 &&
+ 					    start <= s->memory->getLength() &&
+ 					    (uint64_t)(fLogicalH - 1) * row + fLogicalW * 4 <= s->memory->getLength() - start) {
++						/* (0184) Adreno 650 2D hardware bilinear scaler directly into off-screen flip frame.
++						 * Serialized behind Turnip render on the single GPU ring: zero CPU scaling, zero civac, zero races. */
++						if (fFlipCount == 3 && target >= 0 && v2Fence != 0 && fGpuBlitState >= 0) {
++							if (fGpuBlitState == 0 && sweet_gpu_blit_can_init()) {
++								fGpuBlitState = sweet_gpu_blit_setup(fFlipPA, fFlipStride, fHeight) ? 1 : -1;
++							}
++							if (fGpuBlitState == 1) {
++								uint64_t blitUs = 0;
++								if (sweet_gpu_blit_scale(s, start, fLogicalW, fLogicalH, row,
++								    target, fWidth, fHeight, fFlipStride, &blitUs)) {
++									if (gpuBlitUsed != NULL) {
++										*gpuBlitUsed = true;
++									}
++									if ((fGpuBlitFlips++ % 60) == 0) {
++										IOLog("SWEET FB: Air gpu2d %u wait %llu us races %u v2waits %u\n",
++										    fGpuBlitFlips, blitUs, fSnapRaces, fStatV2Waits);
++									}
++									s->release();
++									continue;
++								}
++							}
++						}
++						/* Fallback CPU path: ensure Turnip render finished before CPU reads the IOSurface. */
++						if (v2Fence != 0 && !sweet_gpu_v2_fence_ready(v2Fence)) {
++							(void)sweet_gpu_v2_wait(v2Fence, 100000000ull);
++						}
+ 						const uint32_t packed = fLogicalW * 4;
+ 						const uint64_t t0 = mach_absolute_time();
+ 						if (!sweet_touch_boost_active()) {
+@@ -1900,6 +1952,9 @@
+ 						}
+ 					} else {
+ 						if (v2Fence != 0) {
++							if (!sweet_gpu_v2_fence_ready(v2Fence)) {
++								(void)sweet_gpu_v2_wait(v2Fence, 100000000ull);
++							}
+ 							sweet_gpu_to_memory((void *)(src + start), s->memory->getLength() - start);
+ 						}
+ 						presentSmooth(src + start + (uint64_t)sy * row, row, sx, w, dy, h, px0, px1, py0, py1);
+@@ -1907,6 +1962,12 @@
+ 					s->release();
+ 					continue;
+ 				}
++				if (v2Fence != 0) {
++					if (!sweet_gpu_v2_fence_ready(v2Fence)) {
++						(void)sweet_gpu_v2_wait(v2Fence, 100000000ull);
++					}
++					sweet_gpu_to_memory((void *)(src + start), s->memory->getLength() - start);
++				}
+ 				for (uint32_t py = py0; py < py1; py++) {
+ 					int32_t ys = ((int32_t)py - fFitBand) * fFitDen / fFitNum - dy;
+ 					const uint32_t *from = (const uint32_t *)(src + start +
