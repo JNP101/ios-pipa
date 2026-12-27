@@ -16,7 +16,7 @@ Apple's open-source XNU kernel (`xnu-8796`, macOS 13.5 / iOS 16 era) running on 
 | **SoC** | Qualcomm Snapdragon 870 (`SM8250-AC` "kona", 7 nm) | SM8250 platform layer, ARMv8.2-A, XNU `13.5` (`DEVELOPMENT_ARM64_SWEET`) |
 | **CPU** | Kryo 585 (1× A77 3.19 GHz Prime, 3× A77 2.42 GHz Gold, 4× A55 1.80 GHz Silver) | PSCI SMP (`cpumask=0xf1`: 1 Silver + 3 Gold + 1 Prime active), EPSS cpufreq governor + 75 °C cap, GICv3 (PPI 27 timer) |
 | **GPU** | Qualcomm Adreno 650 (587 MHz kept) | `SweetGPU` + `SweetAccelerator` (`IOAcceleratorES`, `sweetmtl=2`) → `SweetMetal2.bundle` (`metal2vulkan` + Mesa Turnip Vulkan) |
-| **Display** | 11.0" Tianma IPS LCD, `1800×2880` portrait scanout, 120 Hz dual-DSI (`VIG0`+`VIG1` on `CTL0`, `INTF1`+`INTF2`) | `AppleCLCD` / `IOMobileFramebuffer`: `1540×2464 @2x` Air canvas scaled 90/77 via 4-thread bilinear scaler + dual-pipe `VIG0`+`VIG1` hardware page flips (`0x9c000000`, `0xd0000000`, `0xd1500000`) |
+| **Display** | 11.0" Tianma IPS LCD, `1800×2880` portrait scanout, 120 Hz dual-DSI (`VIG0`+`VIG1` on `CTL0`, `INTF1`+`INTF2`) | `AppleCLCD` / `IOMobileFramebuffer`: `1540×2464 @2x` Air canvas scaled 90/77 via zero-snapshot 4-thread work-stealing bilinear scaler + triple-buffered dual-pipe `VIG0`+`VIG1` hardware page flips (`0x9c000000`, `0xd0000000`, `0xd1500000`) |
 | **Touchscreen** | Novatek NT36532 (Tianma cascade dual-chip) on `qupv3_se4_spi`, TLMM South (`0x0f500000`), RST GPIO 33, IRQ GPIO 39 | Kernel `bsd/dev/sweet_touch.c` cascade FW loader (`novatek_nt36532_m82_fw_tm.bin`), event buffer `0x125800`, 16-bit super-res → `SweetHID` (`air_edge=30` panel px) |
 | **Wi-Fi** | Qualcomm QCA6390 over PCIe (`1c00000.qcom,pcie`) | FreeBSD 15.1 LinuxKPI + unmodified Linux 7.0.14 `ath11k` (`en0`, `sweetwifi=12`) |
 | **Bluetooth** | Qualcomm QCA6390 over GENI UART (`qupv3_se6_4uart`, 115200 baud) | Kernel `bsd/dev/sweet_bt.c` H4 control socket (`com.sweet.bluetooth`, `sweetbt=6`) + `libsweet-bt.dylib` injected into `bluetoothd`/`BlueTool` |
@@ -30,18 +30,18 @@ Apple's open-source XNU kernel (`xnu-8796`, macOS 13.5 / iOS 16 era) running on 
 
 ## Verified Hardware Status
 
-Measured on `pipa-air-11` builds (latest tested: commit `610f7e7`, XNU CI `52124463299`, profile `air-flip` — iPadOS 16.7.16 `20H392`).
+Measured on `pipa-air-11` builds (latest tested: commit `d173d2e`, XNU CI `52139303380`, profile `air-flip` — iPadOS 16.7.16 `20H392`).
 
 | Subsystem | Status | Verified Details & Known Limits |
 | --- | --- | --- |
 | **Boot Chain** | ✅ Working | Zero-flash `fastboot boot` via `shim/` (header v1); boots straight to iPadOS without modifying Android `boot` |
 | **iPadOS SpringBoard** | ✅ Working | `iPad6,7` (`J98aAP`) tablet UI, Dock, multitasking, sharp `1540×2464 @2x` Air canvas, zero `backboardd`/`SpringBoard` crashes |
-| **GPU (`SweetMetal2`)** | ✅ Working | Adreno 650 (587 MHz) + Turnip Vulkan via `SweetAccelerator` (`sweetmtl=2`); `backboardd` renders blur/transparency (`998/998` commits, `118,948` draws, `0` DeviceLost in 120 s test); `SweetFramebuffer` syncs to `backboardd` GPU fences + `dc civac` (`0.47 ms`) |
-| **Display Pipeline** | ✅ Working (Tear-Free) | Dual-pipe `VIG0`+`VIG1` hardware page flips on `CTL0` (`flush mask 0x3`, `558` flips verified, zero tearing reported); 4-thread bilinear scaler hits `5.8–6.4 ms` on big cores, active peak ~`27.9 FPS` (`28.7 ms` median when one static band lands on Silver CPU 0 — dynamic work-stealing next) |
+| **GPU (`SweetMetal2`)** | ✅ Working | Adreno 650 (587 MHz) + Turnip Vulkan via `SweetAccelerator` (`sweetmtl=2`, O(1) FIFO BO handle quarantine + stall recovery); `backboardd` renders blur/transparency with `0` `DeviceLost` and `0` `SWEET MTL` errors across `14,072` flips (~16 min run); `SweetFramebuffer` syncs to `backboardd` GPU fences + parallel `dc civac` (`0.28 ms`) |
+| **Display Pipeline** | ✅ Working (Tear-Free) | Triple-buffered dual-pipe `VIG0`+`VIG1` hardware page flips on `CTL0` (`flush mask 0x3`, `14,072` flips verified, `0` flip waits, zero tearing); zero-snapshot 4-thread work-stealing bilinear scaler averages **`8.11 ms` copy**, reaching **`57.8 FPS` sustained peak** (`578/598`) on continuous animation and `30–48 FPS` during heavy app/SpringBoard launches (remaining CPU load & `swap()` vsync wait are the next targets) |
 | **Touchscreen** | ✅ Working | Novatek NT36532 Tianma cascade FW boots on attempt 1 (`reset state 0xa0`); multi-touch, Home/Dock swipes (`air_edge=30`), flick-down numbers work. Dedicated `123` key switch inconsistent; **stylus/pen not implemented** |
-| **Wi-Fi (`ath11k`)** | ✅ Working | Dual-band scan, WPA2 association, IPv4/default route, DNS, and HTTPS verified (Google loaded in Safari on WPA2 hotspot); YouTube page load failed in Air Phase; WPA3 untested |
+| **Wi-Fi (`ath11k`)** | ✅ Working | Dual-band scan, WPA2 association, IPv4/default route, DNS, and HTTPS verified (Google loaded in Safari on WPA2 hotspot; `0` link drops across 16 min); YouTube page load failed in Air Phase; WPA3 untested |
 | **Bluetooth** | ✅ Working (A2DP offline) | QCA6390 HCI/LMP `0xb`, H4 connected to `bluetoothd`, Classic + LE pairing, **A2DP stereo audio confirmed audible** in offline WAV test (`btp`); longer app playback & `mediaserverd` aborts still open |
-| **Battery / Gauge** | ✅ Working (Read-only) | Real PM8150B Gen4 readings (`sweetbattery=2`): SOC %, mV, signed net mA, and **52/52 valid temperature samples (`26–29 °C`)**. USB SDP often shows net discharge (~`-315 mA` median) while active; charger control/fast-charge tuning not implemented |
+| **Battery / Gauge** | ✅ Working (Read-only) | Real PM8150B Gen4 readings (`sweetbattery=2`): SOC %, mV, signed net mA, and **247/247 valid temperature samples (`26–31 °C`)**. USB SDP often shows net discharge (~`-404 mA` median) while active; charger control/fast-charge tuning not implemented |
 | **Hardware Buttons** | ✅ Working | Power key and volume rockers work; screen off blanks all flip frames and slows vsync timer (`x4`) |
 | **Storage & Logging** | ✅ Working | Read/write HFS+ on dedicated `iosroot` UFS partition (`ufsroot=iosroot`) + persistent `SWEETLOG` ring capture |
 | **Internal Speakers** | ❌ Not Yet Working | Hardware is 4× AW88261 (`awinic/aw88230_2113_pipa.bin`, 57 regs/profile verified on Linux), not Apollo's CS35L41. Needs ADSP + Tertiary TDM + AW88261 kernel driver |

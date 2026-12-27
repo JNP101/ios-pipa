@@ -2,6 +2,57 @@
 
 ## 2026-12-25 — iPadOS 16.7.16 on the Tianma Pad 6
 
+### 2026-12-28 — Air Flip 0182 → 0183: DeviceLost Root-Caused & Fixed, Zero-Snapshot Direct Scale Reaches 57.8 FPS
+
+* **Patch 0182 (`3cba871`, CI `52133717394` `macos-15`):** Work-stealing
+  32-row chunks + branchless `fXPacked` + parallel `dc civac`/snapshot +
+  true triple-buffering cut `copy_ms` from `29.45 ms` to `9.67 ms` (`0`
+  flip waits), **but hit `DeviceLost` at `t=70s`** (`boot-log-NN467N7b`,
+  `x67498` refusals, rapid two-frame flicker & frozen UI).
+* **Root cause of `DeviceLost`:** GPU hardware did not hang (`c949/0 d949`,
+  `0` recoveries, `v2waits` stopped immediately at `9236`). Turnip's
+  `tu_knl_darwin.cc` (`darwin_bo_finish`) calls `NativeAdrenoMethodBoFree`
+  *before* `memset(bo, 0)` clears `dev->bo_map[handle]`, while
+  `SweetAcceleratorUserClient::newSlot()` scanned from slot `0` every time.
+  Under 4-core saturation, a concurrent `BoAlloc`/`BoImport` reclaimed the
+  just-freed handle before `memset(bo, 0)` ran, wiping the live `tu_bo`
+  (`iova = 0` / `handle = 0`) and causing `kIOReturnBadArgument` →
+  `vk_device_set_lost()`.
+* **Patch 0183 (`d173d2e`, CI `52139303380` `macos-15-intel`, image SHA256
+  `04360cb2968137f3ba6c4f4f33528e3da19a106710a59f8a20fce00e20004388`):**
+  1. `SweetAccelerator.cpp`: O(1) FIFO free-slot quarantine (`fBOCap`
+     starting at `2048`, proactive doubling when `< 1024` free slots
+     remain) + rate-limited error logging on failed methods and
+     `clientMemoryForType()`.
+  2. `SweetGPU.cpp`: cumulative `sweet_gpu_v2_wait()` stall tracking
+     across Turnip's 100 ms slices (`>= 2 s` triggers report + recovery).
+  3. `SweetFramebuffer.cpp`: pre-flip `v2Fence` check (`IODelay(300)`) +
+     zero-snapshot direct scale (`pipa_direct_scale=1` default: parallel
+     `dc civac` + direct 4-core bilinear scale from IOSurface into
+     off-screen flip buffer, cutting `30.4 MB/frame` of DRAM traffic).
+* **Hardware verification (`work-ipsw/boot-log-PlKkhEPu/sweetlog.txt`,
+  flush #810, ~16 min run):**
+  * **Stability 100% restored:** **`14,072` hardware page flips**, **`0`
+    `DeviceLost`**, **`0` `SWEET MTL` errors**, **`0` GPU recoveries**,
+    **`0` `backboardd`/`SpringBoard` crashes**, **`0` flip waits**.
+    User confirmed rapid flicker is completely gone.
+  * **Performance:** `copy_ms = 8.11 ms` across 34 active windows
+    (`11,822/12,600` shown = `93.8%`; `civac = 0.28 ms`, `snap = 0.00 ms`,
+    `scale = 6.2–8.5 ms`). Continuous animation hit **`57.8 FPS` sustained
+    peak** (`578/598`, windows `55.9..57.8 FPS`); heavy app launches
+    (`Preferences`, `Photos`, `FaceTime`, `Files`) ran `30–48 FPS`.
+  * **Other subsystems:** Gen4 temp `247/247` valid (`26–31 °C`), battery
+    `67% -> 65%`, Wi-Fi `1` WPA2 join / `0` drops, Dark timer resumed
+    cleanly twice (`75 s`, `210 s`).
+  * **Remaining smoothness bottlenecks:** (1) `AppleCLCD::swap()` does not
+    wake `presentThread` immediately (waits up to `16 ms` for next
+    `vsyncFired()`, adding input lag and `20–66` straddle drops/10 s);
+    (2) 4-core CPU bilinear scaling still consumes `108–168%` of the 4 big
+    cores, causing thermal capping (`gold 1766 MHz`) during heavy
+    SpringBoard + app launches. Next options: immediate `swap()` wakeup +
+    in-kernel Adreno 650 2D hardware blit (`CP_BLIT`) scaler to cut CPU
+    scaling load from `168%` to `~1%`.
+
 ### 2026-12-27 — Air Flip (0180 + 0181): Tear-Free Dual-Pipe Hardware Page Flips & Gen4 Temperature Verified
 
 * Commit `610f7e7` on `pipa-air-11`, XNU CI `52124463299` (attempt 2 on
