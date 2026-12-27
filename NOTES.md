@@ -2,6 +2,44 @@
 
 ## 2026-12-25 — iPadOS 16.7.16 on the Tianma Pad 6
 
+### 2026-12-27 — Air Flip (0180 + 0181): Tear-Free Dual-Pipe Hardware Page Flips & Gen4 Temperature Verified
+
+* Commit `610f7e7` on `pipa-air-11`, XNU CI `52124463299` (attempt 2 on
+  `macos-15-intel` passed in ~20 min; attempt 1 timed out at 15 min
+  waiting for runner). Image `shim/out/pipa-ipad67-air-flip.img`
+  SHA256 `1adebc3dc863f0f4d1a024179d5b5834f2eee0b9d7d2b3b3808ce6138ef21a16`
+  (605-byte cmdline with `pipa_flip=1`). Temporary fastboot boot returned
+  OKAY after Nura Wi-Fi SSH `reboot bootloader` (69% battery).
+* Capture `work-ipsw/boot-log-bPRJVuf4/sweetlog.txt` (flush #159).
+  **User confirms tearing is completely gone, text stays sharp, blur
+  intact, perceived ~30 FPS.** Zero `backboardd`/`SpringBoard` crashes,
+  zero `DeviceLost`; Metal at t=120s: `998/998` commits completed,
+  `118,948` draws.
+* **Dual-pipe hardware page flips verified:**
+  `CTL0 layer0=0x1000005 top=0 intf_active=0x6`; SMMU match 4 context 4
+  (MMU off, `blocks=0`); `pipa self-test PASSED (latched in 2300/6900 us,
+  intf 1121->1123)`; `VIG0+VIG1 on 0x9c000000 flipped by ctl_0 (flush
+  mask 0x3); frames at 0x9c000000, 0xd0000000, 0xd1500000 (20742144 bytes,
+  stride 7200)`. **558 hardware page flips** across 25 windows.
+* **GPU sync + cache coherency verified:** `1,480` `SweetAccelerator`
+  GPU fence waits (`v2waits`, was 0 before — confirming earlier builds
+  read IOSurfaces mid-render!), `dc civac` median `0.47 ms`, snapshot
+  median `2.16 ms`, `57` snapshot fence races observed (`~10%`).
+  `SwapWait` (`sel 6`) logged 8 samples: `(swapID, flags, 0)` where
+  `flags` is `0x80000000`..`0x80000003` or `1`.
+* **Gen4 battery temperature (0180) verified:** `52/52` valid samples,
+  `26..29 °C` (was `0/132` before). Battery stayed `69% -> 69%`, USB SDP
+  median `-314.5 mA`.
+* **Why active FPS peaked at 27.9 FPS (`280/519` in peak 10 s window):**
+  4-thread bilinear scaling hit **`5.84–6.44 ms`** whenever all 4 static
+  720-row bands ran on big Cortex-A77 cores, but jumped to **`28.7 ms`**
+  whenever 1 static band landed on Silver CPU 0 (`cpumask=0xf1`) or got
+  preempted, leaving the 3 big cores idle waiting on the slow band.
+  Also `250/280` frames waited for `settleFlip()` before starting scaling.
+  Next FPS optimization: switch 4-thread scaler from static 720-row bands
+  to atomic work-stealing 64-row chunks + draw into the 3rd free buffer
+  before waiting on `settleFlip()` to push active motion toward 50–60 FPS.
+
 ### 2026-12-27 — Pause after Air Phase and Air Audio
 
 * Resume display work first. Keep Air sizing, sharp text and working blur.

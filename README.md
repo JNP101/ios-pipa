@@ -1,200 +1,163 @@
 # ios-pipa
 
-**iOS 26 & iPadOS on the Xiaomi Pad 6 (`pipa`, Snapdragon 870 / SM8250-AC)**
+**iPadOS 16.7.16 (`20H392`) on the Xiaomi Pad 6 (`pipa`, Snapdragon 870 / SM8250-AC)**
 
-Apple's open-source XNU kernel running on bare metal on the Xiaomi Pad 6, booting the **unmodified iOS / iPadOS userland** (launchd, system daemons, backboardd, and SpringBoard) with tablet UI layout, Adreno 650 GPU hardware acceleration, multi-touch with stylus digitizer support, quad-speaker audio, Wi-Fi, and Bluetooth.
+Apple's open-source XNU kernel (`xnu-8796`, macOS 13.5 / iOS 16 era) running on bare metal on the Xiaomi Pad 6 (Tianma `m82_36` panel), booting an **unmodified iPadOS 16.7.16 (`iPad6,7` / `J98aAP`, arm64)** userland (`launchd`, `backboardd`, `SpringBoard`) with Adreno 650 Metal-over-Turnip GPU acceleration, tear-free dual-pipe hardware page flips, Novatek NT36532 touch, PM8150B battery telemetry, Wi-Fi (`ath11k`), and Bluetooth (`QCA6390` + A2DP stereo).
 
 > [!WARNING]
-> This is an active community porting project and research initiative, not a commercial product. Apple's security policies (AMFI, code signing enforcement, secure enclaves) are relaxed for hardware bring-up. Installing the iOS root volume onto internal flash occupies Android's `userdata` partition and will erase user data.
+> This is an active community porting and research project, not a daily-driver OS. Apple security enforcement (AMFI, code signing, sandbox policies) is relaxed for bring-up. Always back up partitions before modifying UFS; dual-booting via a dedicated `iosroot` partition (e.g. alongside Linux/Nura) is supported without touching Android's `boot` partition.
 
 ---
 
-## Hardware Architecture
+## Hardware Profile & Active Drivers (`pipa-air-11`)
 
-| Component | Hardware Specification on Xiaomi Pad 6 (`pipa`) | Port Driver & Subsystem |
+| Component | Hardware on Xiaomi Pad 6 (`pipa`) | Actual Driver & Implementation |
 | --- | --- | --- |
-| **SoC** | Qualcomm Snapdragon 870 5G (`SM8250-AC` "kona", 7nm TSMC) | SM8250 platform layer, ARMv8.2-A |
-| **CPU** | 8-core Kryo 585 (1x Cortex-A77 @ 3.20 GHz Prime, 3x Cortex-A77 @ 2.42 GHz Gold, 4x Cortex-A55 @ 1.80 GHz Silver) | PSCI SMP core bring-up, GICv3 interrupt controller (INTID 27 PPI timer) |
-| **GPU** | Qualcomm Adreno 650 (670 MHz boost / 587 MHz nominal) | Mesa Freedreno (FD650, OpenGL ES 3.2) + Hakios-Metal + CoreAnimation bridge |
-| **Display** | 11.0" IPS LCD, 2880 × 1800 (16:10 aspect ratio), 144 Hz, 309 ppi | `AppleCLCD` / `IOMobileFramebuffer` / `IOSurface` over ABL `cont_splash` buffer |
-| **Touchscreen** | Novatek NT36523 on `qupv3_se4_spi` (TLMM GPIO 39 IRQ) | `tools/touch-nt36523` SPI protocol driver + digitizer/Apple Pencil translation |
-| **Audio** | Quad stereo speakers (4x Awinic AW882xx / CS35L41 Smart PAs) + WCD938x codec | ADSP AudioReach firmware loader + CoreAudio HAL output plugin |
-| **Wi-Fi** | Qualcomm FastConnect 6900 / QCA6390 (Wi-Fi 6, 802.11ax) over PCIe | FreeBSD LinuxKPI + Linux `ath11k` driver integrated into kernel |
-| **Bluetooth** | Qualcomm Bluetooth 5.2 over UART @ 921600 / 3200000 baud | `libpipa-bt.dylib` userspace transport bridge + firmware patch loader |
-| **Storage** | UFS 3.1 host controller (`ufshc@1d84000`) | Native Qualcomm UFS host controller driver; HFS+ / APFS root volume |
-| **Memory** | 6 GB / 8 GB LPDDR5 RAM | High-memory DDR bank mapped from `0x100000000` |
-| **Boot Chain** | Unlocked Xiaomi ABL | Non-destructive `fastboot boot shim-boot-pipa.img` OR Mu-Silicium UEFI `xnuloader.efi` |
+| **SoC** | Qualcomm Snapdragon 870 (`SM8250-AC` "kona", 7 nm) | SM8250 platform layer, ARMv8.2-A, XNU `13.5` (`DEVELOPMENT_ARM64_SWEET`) |
+| **CPU** | Kryo 585 (1× A77 3.19 GHz Prime, 3× A77 2.42 GHz Gold, 4× A55 1.80 GHz Silver) | PSCI SMP (`cpumask=0xf1`: 1 Silver + 3 Gold + 1 Prime active), EPSS cpufreq governor + 75 °C cap, GICv3 (PPI 27 timer) |
+| **GPU** | Qualcomm Adreno 650 (587 MHz kept) | `SweetGPU` + `SweetAccelerator` (`IOAcceleratorES`, `sweetmtl=2`) → `SweetMetal2.bundle` (`metal2vulkan` + Mesa Turnip Vulkan) |
+| **Display** | 11.0" Tianma IPS LCD, `1800×2880` portrait scanout, 120 Hz dual-DSI (`VIG0`+`VIG1` on `CTL0`, `INTF1`+`INTF2`) | `AppleCLCD` / `IOMobileFramebuffer`: `1540×2464 @2x` Air canvas scaled 90/77 via 4-thread bilinear scaler + dual-pipe `VIG0`+`VIG1` hardware page flips (`0x9c000000`, `0xd0000000`, `0xd1500000`) |
+| **Touchscreen** | Novatek NT36532 (Tianma cascade dual-chip) on `qupv3_se4_spi`, TLMM South (`0x0f500000`), RST GPIO 33, IRQ GPIO 39 | Kernel `bsd/dev/sweet_touch.c` cascade FW loader (`novatek_nt36532_m82_fw_tm.bin`), event buffer `0x125800`, 16-bit super-res → `SweetHID` (`air_edge=30` panel px) |
+| **Wi-Fi** | Qualcomm QCA6390 over PCIe (`1c00000.qcom,pcie`) | FreeBSD 15.1 LinuxKPI + unmodified Linux 7.0.14 `ath11k` (`en0`, `sweetwifi=12`) |
+| **Bluetooth** | Qualcomm QCA6390 over GENI UART (`qupv3_se6_4uart`, 115200 baud) | Kernel `bsd/dev/sweet_bt.c` H4 control socket (`com.sweet.bluetooth`, `sweetbt=6`) + `libsweet-bt.dylib` injected into `bluetoothd`/`BlueTool` |
+| **Audio** | 4× Awinic AW88261 Smart PAs (I2C `1-0036/37`, `3-0034/35`, Tertiary TDM DAI 56) + ADSP | **Built-in speakers not yet ported** (upstream Apollo driver is CS35L41 and incompatible). **Bluetooth A2DP stereo** verified in offline playback test |
+| **Battery / Power** | PM8150B Gen4 fuel gauge (SPMI SID 2) + KTZ8866 backlight | Kernel `SweetBattery` (`sweetbattery=2`): real SOC %, voltage (mV), signed net current (mA), and Gen4 temperature (°C) |
+| **Storage** | UFS 3.1 (`ufshc@1d84000`) | Native UFS driver mounting journaled HFS+ root (`ufsroot=iosroot`) + persistent ring log (`SWEETLOG`) at end of partition |
+| **Memory** | 8 GB LPDDR5 (`0x80000000..0xbbb00000`, `0xc0000000..0x280000000`) | `--highmem` maps 4 GiB XNU DRAM at `0x100000000`; unreserved 32-bit RAM (`0xd0000000`/`0xd1500000`) holds extra scanout buffers |
+| **Boot Chain** | Unlocked Xiaomi ABL | Zero-flash `fastboot boot` of Android header-v1 boot image (`shim/` + XNU Mach-O + ADT + boot-args) |
 
 ---
 
-## Progress Overview
+## Verified Hardware Status
 
-| Subsystem | Status | Progress | Notes |
-| --- | --- | --- | --- |
-| **Boot Chain** | ✅ Operational | 100% | Stock ABL → `fastboot boot` shim → XNU Mach-O → HFS+ root on UFS |
-| **Tablet SpringBoard** | ✅ Operational | 95% | iPadOS tablet interface, dock, landscape/portrait launcher, multitasking |
-| **GPU Acceleration** | ✅ Operational | 85% | Adreno 650 GMU power-up, Mesa Freedreno + CoreAnimation bridge; blur & transparency |
-| **Touch & Stylus** | ✅ Operational | 90% | Novatek NT36523 65-byte protocol, multi-touch gestures, stylus coordinate mapping |
-| **Display Pipeline** | ✅ Operational | 95% | 2880×1800 native 16:10 canvas, TE-synced double buffering, tear-free page flips |
-| **Wi-Fi (ath11k)** | ✅ Operational | 90% | QCA6390 / WCN6851 PCIe scan, WPA2/WPA3 association, Safari web browsing |
-| **Bluetooth** | ✅ Operational | 85% | UART HCI transport, A2DP audio streaming, peripheral pairing persistence |
-| **Audio Playback** | ✅ Operational | 80% | Quad speaker array driven by ADSP + AW882xx/CS35L41 HAL plugin |
-| **Hardware Buttons** | ✅ Operational | 100% | PM8150 PON power key and volume rockers produce HID consumer events |
-| **Storage / Root** | ✅ Operational | 100% | Read/write journaled HFS+ volume mounted from UFS `userdata` partition |
-| **Battery / Fuel Gauge**| 🚧 In Progress | 40% | Static 100% indicator; PM8150B fuel-gauge register readout in development |
-| **Sleep / Suspend** | ⏸️ Parked | 10% | Panel blanking on lock; deep SoC sleep (RPMh) pending |
+Measured on `pipa-air-11` builds (latest tested: commit `610f7e7`, XNU CI `52124463299`, profile `air-flip` — iPadOS 16.7.16 `20H392`).
 
----
-
-## Boot Methods
-
-### Method 1: Bare-Metal Fastboot Boot Shim (Zero-Flash)
-The project provides a standalone boot shim (`shim/`) compiled into an Android boot image format. It requires **no flashing to boot partitions**, leaving Android's boot and recovery partitions untouched:
-
-```bash
-fastboot boot out/shim-boot-pipa.img
-```
-
-The shim executes directly from RAM, detects the physical DRAM configuration from ABL's live FDT, initializes MMU translation tables, unpacks `payload.bin` (XNU kernel + Apple Device Tree + boot-args), sets up the 2880×1800 display handover, and jumps into Darwin XNU.
-
-### Method 2: Project Mu-Silicium UEFI Application
-For users running mainline Linux or UEFI multiboot setups on the Xiaomi Pad 6:
-- The custom EFI loader (`loader/xnuloader.efi`) can be booted directly from GRUB or the UEFI Boot Manager.
-- Automatically locates the XNU payload in RAM or flash, builds the Apple Device Tree, exits UEFI boot services, and transfers control to XNU.
+| Subsystem | Status | Verified Details & Known Limits |
+| --- | --- | --- |
+| **Boot Chain** | ✅ Working | Zero-flash `fastboot boot` via `shim/` (header v1); boots straight to iPadOS without modifying Android `boot` |
+| **iPadOS SpringBoard** | ✅ Working | `iPad6,7` (`J98aAP`) tablet UI, Dock, multitasking, sharp `1540×2464 @2x` Air canvas, zero `backboardd`/`SpringBoard` crashes |
+| **GPU (`SweetMetal2`)** | ✅ Working | Adreno 650 (587 MHz) + Turnip Vulkan via `SweetAccelerator` (`sweetmtl=2`); `backboardd` renders blur/transparency (`998/998` commits, `118,948` draws, `0` DeviceLost in 120 s test); `SweetFramebuffer` syncs to `backboardd` GPU fences + `dc civac` (`0.47 ms`) |
+| **Display Pipeline** | ✅ Working (Tear-Free) | Dual-pipe `VIG0`+`VIG1` hardware page flips on `CTL0` (`flush mask 0x3`, `558` flips verified, zero tearing reported); 4-thread bilinear scaler hits `5.8–6.4 ms` on big cores, active peak ~`27.9 FPS` (`28.7 ms` median when one static band lands on Silver CPU 0 — dynamic work-stealing next) |
+| **Touchscreen** | ✅ Working | Novatek NT36532 Tianma cascade FW boots on attempt 1 (`reset state 0xa0`); multi-touch, Home/Dock swipes (`air_edge=30`), flick-down numbers work. Dedicated `123` key switch inconsistent; **stylus/pen not implemented** |
+| **Wi-Fi (`ath11k`)** | ✅ Working | Dual-band scan, WPA2 association, IPv4/default route, DNS, and HTTPS verified (Google loaded in Safari on WPA2 hotspot); YouTube page load failed in Air Phase; WPA3 untested |
+| **Bluetooth** | ✅ Working (A2DP offline) | QCA6390 HCI/LMP `0xb`, H4 connected to `bluetoothd`, Classic + LE pairing, **A2DP stereo audio confirmed audible** in offline WAV test (`btp`); longer app playback & `mediaserverd` aborts still open |
+| **Battery / Gauge** | ✅ Working (Read-only) | Real PM8150B Gen4 readings (`sweetbattery=2`): SOC %, mV, signed net mA, and **52/52 valid temperature samples (`26–29 °C`)**. USB SDP often shows net discharge (~`-315 mA` median) while active; charger control/fast-charge tuning not implemented |
+| **Hardware Buttons** | ✅ Working | Power key and volume rockers work; screen off blanks all flip frames and slows vsync timer (`x4`) |
+| **Storage & Logging** | ✅ Working | Read/write HFS+ on dedicated `iosroot` UFS partition (`ufsroot=iosroot`) + persistent `SWEETLOG` ring capture |
+| **Internal Speakers** | ❌ Not Yet Working | Hardware is 4× AW88261 (`awinic/aw88230_2113_pipa.bin`, 57 regs/profile verified on Linux), not Apollo's CS35L41. Needs ADSP + Tertiary TDM + AW88261 kernel driver |
+| **Backlight / Sleep / Misc** | 🚧 Partial / Untested | Panel blank/wake works; deep SoC sleep (RPMh) unverified; KTZ8866 brightness slider / haptics / microphones / cameras not yet brought up on iPadOS |
 
 ---
 
-## Getting Started
+## Building & Booting (`pipa-dev.sh`)
+
+All build, boot, and log capture workflows are driven by `pipa-dev.sh` (set `PIPA_SERIAL`, `PIPA_TABLET`, and `PIPA_WIFI_MAC` in your environment; private firmware blobs, IPSWs, and raw logs stay local and out of git).
 
 ### 1. Prerequisites
-- Xiaomi Pad 6 (`pipa`) with bootloader unlocked.
-- Linux or macOS workstation (or Android Termux with `fastboot` and `python3`).
-- Android platform tools (`adb`, `fastboot`).
-- Apple IPSW package for iOS 16 / iPadOS 16 / iOS 26 (e.g. iPad Pro 11-inch or iPhone X).
+- Unlocked Xiaomi Pad 6 (`pipa`) with `fastboot`, `mkbootimg`, and `python3` on the host.
+- Apple IPSW for **iPadOS 16.7.16 (`20H392`, `iPad6,7` / iPad Pro 12.9" 1st gen)** — arm64 without PAC, matching the XNU 13.5 userland base.
+- Vendor firmware blobs extracted from the tablet (never committed to git):
+  - Touch: `research/pipa-fw/novatek_nt36532_m82_fw_tm.bin`
+  - GPU: `research/pipa-gpu/{a650_gmu.bin,a650_sqe.fw,a650_zap.mdt,a650_zap.b02}`
+  - Wi-Fi: `research/pipa-wifi/{amss.bin,m3.bin,bdwlan.elf}`
+  - Bluetooth: `research/pipa-bt/{htbtfw20.tlv,htnv20.bin}`
+  - Extracted iPad6,7 DeviceTree: `research/ipsw-x/j98aap.adt`
 
-### 2. Extract Device Firmware Blobs
-Vendor firmware blobs are extracted directly from your tablet's Android installation (never distributed in git):
-
+### 2. Create the iPadOS Root Image
 ```bash
-# Connect tablet in recovery / rooted ADB mode
-tools/pull-gpu-fw.sh       # Extracts a650_gmu.bin, a650_sqe.fw, a650_zap.*
-tools/pull-wifi-fw.sh      # Extracts amss20.bin, m3.bin, regdb.bin, bdwlan.elf
-tools/pull-bt-fw.sh        # Extracts htbtfw20.tlv, htnv20.bin
-tools/pull-audio-fw.sh     # Extracts ADSP firmware and ACDB calibration files
-```
+# Assemble 24 GiB HFS+ root from extracted IPSW DMGs (OS, SystemOS, AppOS)
+sudo bash tools/mkiosroot.sh OS.dmg SystemOS.dmg AppOS.dmg work-ipsw/ipad67-root.img 24G
 
-### 3. Generate Apple Device Tree (ADT)
-The Apple Device Tree provides hardware descriptions to the XNU kernel and configures tablet artwork:
-
-```bash
-# Generate iPad Pro tablet device tree (artwork subtype 2388 for 11" screen)
-python3 tools/mkadt.py shim/out/pipa.adt \
-    --highmem \
-    --artwork-subtype 2388 \
-    --gmu-fw research/pipa-gpu/a650_gmu.bin \
-    --sqe-fw research/pipa-gpu/a650_sqe.fw \
-    --zap-mdt research/pipa-gpu/a650_zap.mdt \
-    --zap-seg research/pipa-gpu/a650_zap.b02 \
-    --wifi-fw research/pipa-wifi/ \
-    --bt-fw research/pipa-bt/
-```
-
-### 4. Build the iPadOS Root Image
-Unpack the system disk images from the Apple IPSW and create the HFS+ volume:
-
-```bash
-# Create sparse HFS+ root volume
-tools/mkiosroot.sh OS.dmg SystemOS.dmg AppOS.dmg ipados-root.img 24G
-
-# Mount and apply pipa tablet tweaks (skips setup, configures iPadOS daemons)
-sudo fsck.hfsplus -fy ipados-root.img
-sudo mount -t hfsplus -o loop,force ipados-root.img /mnt/ipadroot
+# Repair and apply Pad 6 / iPadOS tweaks
+sudo fsck.hfsplus -fy work-ipsw/ipad67-root.img
+sudo mkdir -p /mnt/ipadroot
+sudo mount -t hfsplus -o loop,force work-ipsw/ipad67-root.img /mnt/ipadroot
 sudo python3 tools/pipa-root-tweaks.py /mnt/ipadroot
 sudo umount /mnt/ipadroot
-
-# Convert to sparse image and flash to userdata
-img2simg ipados-root.img ipados-root.simg
-fastboot -S 512M flash userdata ipados-root.simg
 ```
+Write `work-ipsw/ipad67-root.img` to a dedicated ≥25 GiB GPT partition named `iosroot` (so Linux/Android partitions remain intact).
 
-### 5. Pack Payload & Boot
-Combine the compiled kernel, generated ADT, and boot arguments:
+### 3. Build & Temporary-Boot the Recommended `air-flip` Image
+Download the `xnu-kernel` artifact from GitHub Actions (`xnu.yml`) into `xnu/out-flip/xnu-kernel/` and verify `SHA256SUMS`, then:
 
 ```bash
-python3 tools/mkpayload.py \
-    xnu/out/kernel.development.pipa \
-    shim/out/pipa.adt \
-    shim/out/payload.bin \
-    --cmdline 'debug=0xc serial=3 cpus=8 keepsyms=1 rd=ufsroot0 ufsrw=1 rootrw=1 sweetgpu=22 sweetgpukeep=1 sweetgpulevel=6 sweetwifi=12 sweetbt=6 pipafb_native=1'
+export PIPA_SERIAL="<fastboot-serial>"
+export PIPA_TABLET="<user>@<tablet-ip>"
+export PIPA_WIFI_MAC="<aa:bb:cc:dd:ee:ff>"
 
-# Compile boot shim and package with payload
-shim/build.sh shim/out/payload.bin
+# Build ADT + payload + Android header-v1 boot image (shim/out/pipa-ipad67-air-flip.img)
+bash pipa-dev.sh build-air-flip
 
-# Fastboot boot into iPadOS!
-fastboot boot shim/out/shim-boot.img
+# Temporary boot (does NOT flash the boot partition)
+bash pipa-dev.sh boot air-flip
+
+# After rebooting back to Linux/Nura, pull and summarize the kernel ring log
+bash pipa-dev.sh log
 ```
+
+Other profiles in `pipa-dev.sh`: `air-quiet` (no persistent log writes), `air-phase` (single-buffer paced copy fallback), `air-audio` (offline Bluetooth A2DP stereo probe), and `air-native` (`1800×2880 @2x`).
 
 ---
 
-## Boot Arguments Reference
+## Key Boot Arguments (`air-flip`, 605 / 607-byte shim limit)
 
-| Argument | Effect | Default / Recommendation |
-| --- | --- | --- |
-| `rd=ufsroot0 ufsrw=1 rootrw=1` | Mounts root filesystem from UFS `userdata` partition as read/write | Mandatory |
-| `cpus=8` | Enables all 8 Kryo 585 cores (PSCI multicore) | `cpus=8` (or `cpus=1` for bring-up isolation) |
-| `sweetgpu=22 sweetgpukeep=1` | Initializes Adreno 650 GMU and keeps GPU powered for CoreAnimation | Recommended |
-| `sweetgpulevel=6` | Sets Adreno 650 clock speed (Level 1 = 305 MHz, Level 6 = 587 MHz) | `6` for smooth 60–120 fps |
-| `sweetinject=/usr/local/lib/libpipa-ca.dylib:backboardd` | Injects CoreAnimation hardware rendering bridge into backboardd | Required for GPU rendering |
-| `sweetwifi=12` | Starts Qualcomm PCIe ath11k Wi-Fi subsystem | Enabled |
-| `sweetbt=6` | Starts Qualcomm UART Bluetooth transport | Enabled |
-| `pipafb_native=1` | Enables 2880×1800 native 1:1 display canvas without CPU downscaling | Recommended |
-| `wdt=-1 wdt_test=no_user_checkin` | Disables Apple watchdog timer kills for bring-up processes | Mandatory |
+| Argument | Purpose |
+| --- | --- |
+| `rd=ufsroot0 ufsroot=iosroot ufsrw=1 rootrw=1` | Mounts the dedicated `iosroot` UFS partition read/write |
+| `cpumask=0xf1` | Brings up CPU 0 (Silver) + CPUs 4, 5, 6 (Gold) + CPU 7 (Prime) |
+| `sweetfb_hz=60 sweetfb_air=1 sweetfb_native=1 sweetfb_smooth=4` | `1540×2464 @2x` Air canvas with 4-core bilinear scaling |
+| `pipa_flip=1` | Enables dual-pipe `VIG0`+`VIG1` hardware page flips on `CTL0` using `0xd0000000`/`0xd1500000` (with 1-frame self-test & automatic fallback) |
+| `sweetgpu=21 sweetgpukeep=1 sweetgpulevel=6 sweetgpudelay=1 sweetmtl=2` | Brings up Adreno 650 (587 MHz) early and publishes `SweetAccelerator` (`SweetMetal2` Turnip) |
+| `sweettouch=1 sweettouchtlmm=0x0f500000 sweettouchrst=33 sweettouchdelay=0 air_edge=30` | Novatek NT36532 Tianma SPI touch + 30 px edge hint threshold |
+| `sweetwifi=12 sweetbt=6` | QCA6390 `ath11k` Wi-Fi (`en0`) and Bluetooth H4 (`com.sweet.bluetooth`) |
+| `sweetbattery=2` | PM8150B Gen4 fuel gauge (SOC, voltage, signed current, temperature) |
+| `sweetinject=/usr/local/lib/libsweet-bt.dylib:bluetoothd,BlueTool;/usr/local/lib/pca.dylib:backboardd` | Bluetooth daemon bridge + Metal2 diagnostic observer |
 
 ---
 
 ## Repository Structure
 
-```
-├── .github/workflows/       # GitHub Actions CI (XNU kernel, Mesa, Metal, userland)
-├── docs/                   # Engineering documentation and hardware datasheets
-├── loader/                 # Project Mu-Silicium UEFI loader application (xnuloader.efi)
-├── shim/                   # Bare-metal fastboot bootloader shim (C + asm + MMU)
-├── tools/                  # ADT builder, payload packer, rootfs creator, log pullers
-│   ├── touch-nt36523/      # Novatek NT36523 SPI protocol decoder & digitizer tests
-│   ├── root-files/         # Drop-in configuration overlays for iOS rootfs
-│   ├── mkadt.py            # Apple Device Tree generator tailored for pipa
-│   ├── mkpayload.py        # Combines kernel + ADT + boot-args
-│   ├── mkiosroot.sh        # Builds HFS+/APFS image from IPSW
-│   └── pipa-root-tweaks.py # Tablet rootfs optimizations & daemon skips
-├── userland/               # Open-source libraries built for iOS arm64
-│   ├── ca-bridge/          # CoreAnimation bridge for Mesa Freedreno / Metal
-│   ├── metal/              # Hakios-Metal driver core for Adreno 650
-│   ├── mesa/               # Mesa Freedreno (OpenGL ES 3.2 / Turnip Vulkan)
-│   ├── audio/              # CoreAudio HAL plugin for quad speakers
-│   ├── bt-inject/          # Bluetooth daemon UART injection
-│   └── fix/                # libpipa-fix runtime overrides (APFS/Sandbox/MobileGestalt)
-├── wifi/                   # FreeBSD LinuxKPI compatibility layer for ath11k
-└── xnu/patches/            # Patch series applied on Apple open-source XNU
+```text
+├── .github/workflows/       # GitHub Actions CI (xnu.yml with macos-15 / macos-15-intel, metal2, bt, audio)
+├── NOTES.md                 # Detailed chronological engineering & test logs
+├── pipa-dev.sh              # Build, temporary boot, and log-capture script (Air profiles)
+├── shim/                    # Bare-metal fastboot boot shim (header v1, C + ARM64 asm)
+├── loader/                  # UEFI loader experiments
+├── tools/                   # ADT/payload/rootfs builders, log decoder, and verification harnesses
+│   ├── mkadt.py             # Apple Device Tree builder (--product-adt, --highmem, firmware blobs)
+│   ├── mkpayload.py         # Packs XNU Mach-O + ADT + boot-args
+│   ├── mkiosroot.sh         # Builds HFS+ root image from IPSW DMGs
+│   ├── pipa-root-tweaks.py  # iPadOS rootfs tweaks for Pad 6
+│   ├── pipa-report.py       # Summarizes SWEETLOG captures (display, flips, GPU, battery, Wi-Fi, BT)
+│   ├── pipa-audio-check.sh  # Read-only Linux check of Pad 6 ADSP/TDM/AW88261 wiring
+│   ├── pipa-amp-profiles.py # Read-only parser/validator for Pad 6 AW88261 ACF firmware
+│   ├── pipa-power-check.sh  # Read-only Linux PM8150B / qcom-battery sampler
+│   ├── validate-repo.py     # Verifies all 181 XNU patches, Python tools, and shell scripts
+│   └── root-files/          # Rootfs overlay manifests (mgcache-reset, aegir-off, probes)
+├── userland/                # iOS arm64 userland components & probes
+│   ├── metal2/              # SweetMetal2 (metal2vulkan + Turnip Vulkan) + CA/Metal probes
+│   ├── bt-inject/           # libsweet-bt.dylib for bluetoothd / BlueTool
+│   ├── audio/               # CoreAudio HAL plugin + btp A2DP stereo probe
+│   ├── ca-bridge/           # Legacy OpenGL ES CoreAnimation bridge
+│   └── fix/                 # Runtime overrides (libsweet-fix.dylib)
+├── wifi/                    # FreeBSD LinuxKPI compatibility layer for ath11k
+└── xnu/patches/             # Contiguous 0001–0181 patch series on Apple open-source XNU
 ```
 
 ---
 
-## Community & Credits
+## Credits & Upstream Projects
 
-This project builds upon pioneering work in the mobile Darwin / XNU ecosystem:
-- **Apple Inc.:** Open-source releases of the XNU kernel, IOHIDFamily, libpthread, and HFS.
-- **[ios-apollo](https://github.com/aTechGeekDev/ios-apollo):** Snapdragon 865/870 Adreno 650 GPU bring-up, QCA6390 ath11k integration, and boot shim architecture.
-- **[iPadOS-nabu](https://github.com/mytiantian001/iPadOS-nabu):** Xiaomi tablet display scaling, iPadOS rootfs adaptations, and Novatek NT36523 SPI protocol reverse-engineering.
-- **[Hakios](https://github.com/oosexgang/hakios-xnu-kernel) & [UniXNU](https://github.com/UniXNU/UniXNU):** Foundational ARM64 XNU bring-up on non-Apple hardware and Metal/Freedreno graphics architecture.
-- **[hakios-thyme-mi10s](https://github.com/Liquidation0619/hakios-thyme-mi10s):** Snapdragon 870 (SM8250-AC "kona") kernel overlay and timings.
-- **[hakios-arm64e-dada](https://github.com/superboyyy/hakios-arm64e-dada):** iOS 26 userland research and Metal translation pipelines.
-- **Mainline Linux for pipa:** Developers adomerle, map220v, TheMojoMan, and the Xiaomi Pad 6 linux community.
-- **[Mesa 3D](https://mesa3d.org):** Freedreno Gallium driver and Turnip Vulkan driver.
-
----
+- **Apple Inc.:** Open-source XNU kernel, IOHIDFamily, and Darwin subsystems.
+- **[ios-apollo](https://github.com/aTechGeekDev/ios-apollo):** SM8250 Adreno 650, QCA6390 `ath11k`/BT, display flip, and boot shim foundation.
+- **[IOS-26-Hot](https://github.com/nithinyadavamaraboina-online/IOS-26-Hot) & [UniXNU](https://github.com/UniXNU/UniXNU):** `SweetAccelerator` / `NativeAdreno` ABI and `metal2vulkan` Metal-over-Turnip stack.
+- **[Hakios](https://github.com/enesuzun2002/hakios-apollo):** SM8250 DPU page-flip, PMIC, and ADSP/audio architecture references.
+- **[iPadOS-nabu](https://github.com/mytiantian001/iPadOS-nabu):** Xiaomi tablet bring-up and Novatek touch research.
+- **Mainline Linux `pipa` community:** Device tree, Tianma panel, PM8150B Gen4 gauge, and AW88261 hardware documentation.
+- **Mesa 3D:** Turnip Adreno Vulkan driver.
 
 ## License
 
-- Kernel patches and port drivers are distributed under the [Apple Public Source License (APSL 2.0)](LICENSE.APSL).
-- Shims, tools, and integration scripts are distributed under the [MIT License](LICENSE).
-- iOS, iPadOS, SpringBoard, and proprietary Apple assets are the intellectual property of Apple Inc. and are not distributed in this repository.
+- Kernel patches and XNU-derived code follow the Apple Public Source License (APSL 2.0) / upstream component licenses noted in each file.
+- Repository tooling and shims are covered by [LICENSE](LICENSE).
+- Apple IPSW binaries, iPadOS userland, and Qualcomm/Novatek/Awinic vendor firmware blobs are **not** distributed in this repository.
