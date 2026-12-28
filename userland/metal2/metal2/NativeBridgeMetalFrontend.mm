@@ -272,15 +272,15 @@ static uint64_t gTexturePoolBytes;
 static std::atomic<uint64_t> gTexturePoolHits,gTexturePoolMisses;
 static void texturePoolLimits(uint64_t *capBytes,size_t *capCount) {
  const char *prog=getprogname();
- if(prog && !strcmp(prog,"backboardd")){*capBytes=256ull<<20;*capCount=128;}
- else if(prog && !strcmp(prog,"SpringBoard")){*capBytes=96ull<<20;*capCount=64;}
+ if(prog && !strcmp(prog,"backboardd")){*capBytes=320ull<<20;*capCount=512;}
+ else if(prog && !strcmp(prog,"SpringBoard")){*capBytes=96ull<<20;*capCount=128;}
  else{*capBytes=0;*capCount=0;}
 }
 static bool canPoolTextureDesc(const NmbTextureDescriptor &req) {
  const char *prog=getprogname();
  if(!prog || (strcmp(prog,"backboardd")!=0 && strcmp(prog,"SpringBoard")!=0))return false;
  if(req.type!=MTLTextureType2D || req.depth!=1 || req.levels!=1 || req.samples!=1 || req.array_length!=1)return false;
- if(req.width<16 || req.height<16)return false;
+ if(req.width<64 || req.height<64)return false;
  return (req.usage&MTLTextureUsageRenderTarget)!=0 && (req.usage&MTLTextureUsageShaderWrite)==0;
 }
 static NmbTexture *takePooledTexture(const NmbTextureDescriptor &req) {

@@ -1,0 +1,79 @@
+--- a/osfmk/kern/sched_prim.c
++++ b/osfmk/kern/sched_prim.c
+@@ -5055,6 +5055,26 @@
+ 		}
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	/*
++	 * (xnu 0186) Qualcomm big.LITTLE (SM8250-AC / SM7150) orders logical CPUs
++	 * from little (Silver A55 at cpu 0) to big (Gold A77) and Prime (highest id).
++	 * Promote a NULL or lower-numbered idle hint onto the highest idle primary
++	 * core (Prime -> Gold -> Silver) so backboardd and UI threads run on
++	 * Prime/Gold instead of sticking to Silver cpu 0.
++	 */
++	if (pset->online_processor_count > 1 &&
++	    (processor == PROCESSOR_NULL ||
++	    (processor->processor_set == pset && processor->state == PROCESSOR_IDLE))) {
++		uint64_t sweet_idle = (pset->cpu_state_map[PROCESSOR_IDLE] &
++		    pset->primary_map & pset->recommended_bitmask);
++		int best = bit_first(sweet_idle);
++		if (best >= 0 && (processor == PROCESSOR_NULL || best > processor->cpu_id)) {
++			processor = processor_array[best];
++		}
++	}
++#endif
++
+ 	/*
+ 	 * At this point, we may have a processor hint, and we may have
+ 	 * an initial starting pset. If the hint is not in the pset, or
+@@ -5090,6 +5110,13 @@
+ 				break;
+ 			case PROCESSOR_RUNNING:
+ 			case PROCESSOR_DISPATCHING:
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++				/* (xnu 0186) Never stick to busy Silver cpu 0 when big cores are online */
++				if (processor->cpu_id == 0 && (pset_available_cpumap(pset) & ~1ULL) != 0) {
++					processor = PROCESSOR_NULL;
++					break;
++				}
++#endif
+ 				/*
+ 				 * Hint is for an active CPU. This fast-path allows
+ 				 * realtime threads to preempt non-realtime threads
+@@ -5246,7 +5273,11 @@
+ 		/* there shouldn't be a pending AST if the processor is idle */
+ 		assert((idle_primary_map & pset->pending_AST_URGENT_cpu_mask) == 0);
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++		int cpuid = bit_first(idle_primary_map);
++#else
+ 		int cpuid = lsb_first(idle_primary_map);
++#endif
+ 		if (cpuid >= 0) {
+ 			processor = processor_array[cpuid];
+ 			return processor;
+@@ -5391,7 +5422,11 @@
+ 		 */
+ 		if (lc_processor == PROCESSOR_NULL) {
+ 			cpumap_t available_map = pset_available_cpumap(pset);
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++			cpuid = bit_first(available_map);
++#else
+ 			cpuid = lsb_first(available_map);
++#endif
+ 			if (cpuid >= 0) {
+ 				lc_processor = processor_array[cpuid];
+ 				lowest_count = SCHED(processor_runq_count)(lc_processor);
+@@ -8308,7 +8343,11 @@
+ 		primary_map = bit_ror64(primary_map, 1);
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	int rotid = bit_first(primary_map);
++#else
+ 	int rotid = lsb_first(primary_map);
++#endif
+ 	if (rotid >= 0) {
+ 		int cpuid = avoid_cpu0 ? ((rotid + 1) & 63) : rotid;
+ 
