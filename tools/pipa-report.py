@@ -71,9 +71,86 @@ def touch_report(log):
           f"edge outside 30px={affected} nearby triples={triplets} all-edge triples={edge_triplets}")
 
 
-def report(path):
+def air_report(log):
+    """Per-boot counters. Swap and flip windows can straddle the same frame."""
+    windows = [(int(a), int(b), float(ms), float(peak))
+               for a, b, ms, peak in re.findall(
+                   r"SWEET FB: 10\.0 s: iOS gave (\d+) frames [^\n]*?, (\d+) reached the panel "
+                   r"[^\n]*?the copy ([\d.]+) ms on average, ([\d.]+) at most", log)
+               if int(a) >= 400]
+    if windows:
+        given, shown, copies, worst = zip(*windows)
+        total = sum(shown)
+        average = sum(t*n for t, n in zip(copies, shown)) / total if total else None
+        print(f"Motion (>=400 swaps/10s) windows={len(windows)} reported={total}/{sum(given)} "
+              f"fps={total/(10*len(windows)):.2f} peak_window_fps={max(shown)/10:.1f} "
+              f"present_ms={round(average, 2) if average is not None else 'unknown'} "
+              f"max_ms={max(worst):.1f} windows_over_16.67ms={sum(t > 1000/60 for t in worst)}")
+    flips = re.findall(r"SWEET FB: (\d+) page flips, (\d+) of them frames the GPU scaled "
+                       r"\((\d+) frames waited for the last flip to be taken\)", log)
+    if flips:
+        submitted, scaled, waited = [sum(map(int, column)) for column in zip(*flips)]
+        print(f"Flip requests={submitted} GPU_scaled={scaled} waited={waited} windows={len(flips)}")
+    # Intervals count time between successive requests. A pause can include
+    # a static UI, so keep the longest gaps separate from active motion.
+    gaps = re.findall(r"SWEET FB: Air gaps ms 12/21/30/45 in (\d+)/(\d+)/(\d+)/(\d+)/(\d+) "
+                      r"out (\d+)/(\d+)/(\d+)/(\d+)/(\d+) noTarget (\d+) latchTimeout (\d+) rejected (\d+)", log)
+    if gaps:
+        totals = [sum(map(int, column)) for column in zip(*gaps)]
+        for offset, stage in [(0, 'swap'), (5, 'flip request')]:
+            bins = totals[offset:offset+5]
+            print(f"Air {stage} gaps (ms) <12={bins[0]} 12..<21={bins[1]} 21..<30={bins[2]} "
+                  f"30..<45={bins[3]} >=45={bins[4]}")
+        print("Air retries no_target={} latch_timeout={} rejected={}".format(*totals[10:]))
+    # Each row is one sampled pair of fence waits, not a frame-time trace.
+    samples = re.findall(r"Air gpu2d \d+ render (\d+) blit (\d+) us races \d+ v2waits \d+", log)
+    if samples:
+        render, blit = [list(map(int, column)) for column in zip(*samples)]
+        both = sorted(a+b for a, b in zip(render, blit))
+        p95 = both[(95*len(both)-1)//100]
+        print(f"GPU fence samples={len(samples)} median_render_wait_ms={median(render)/1000:.2f} "
+              f"median_blit_wait_ms={median(blit)/1000:.2f} p95_combined_ms={p95/1000:.2f} "
+              f"over_16.67ms={sum(t*60 > 1000000 for t in both)}")
+    if '2D blit' in log:
+        print("GPU blit self-test passed={} timeout_reports={}".format(
+            "2D blit self-test PASSED" in log,
+            len(re.findall(r"SWEET GPU: 2D blit fence \d+ timed out", log))))
+    # Each cluster reports its busiest core. This does not identify the
+    # CPU running a particular thread, and the samples include startup.
+    loads = []
+    for line in re.findall(r"SWEET CPUFREQ: 10 s: silver [^\n]+", log):
+        busy = re.findall(r"busiest core (\d+)%", line)
+        temps = re.search(r"hottest core (\d+\.\d+) C .*?, GPU (\d+\.\d+) C", line)
+        if len(busy) == 3 and temps:
+            loads.append((*map(int, busy), *map(float, temps.groups()), 'hot: capped' in line))
+    if loads:
+        silver, gold, prime, cpu, gpu, capped = zip(*loads)
+        print(f"CPU busiest core median % silver={median(silver):g} gold={median(gold):g} "
+              f"prime={median(prime):g} capped_windows={sum(capped)}/{len(loads)} "
+              f"max_CPU_C={max(cpu):g} max_GPU_C={max(gpu):g}")
+    # These are cumulative. The last telemetry dump includes earlier samples.
+    pools = re.findall(r"PIPA MTL: J texpool hit=(\d+) miss=(\d+) live=(\d+)/(\d+)MB", log)
+    if pools:
+        hits, misses, live, mb = map(int, pools[-1])
+        ratio = f"{100*hits/(hits+misses):.1f}%" if hits+misses else "unknown"
+        print(f"Texture pool hit={hits} miss={misses} hit_rate={ratio} live={live} size_MiB={mb}")
+    for pattern, message in (
+        (r"J surface cache n=(\d+) sk=(\d+) B=\d+ dup=\d+ us=(\d+) max=(\d+)",
+         "Surface flushes={} skipped={} total_us={} max_us={}"),
+        (r"V cache hit(\d+) miss(\d+) wr(\d+)", "Shader cache hit={} miss={} writes={}"),
+        (r"T pipeline n=(\d+) total=(\d+)ms max=(\d+)ms", "Pipeline creations={} total_ms={} max_ms={}"),
+        (r"G commit-to-complete n=(\d+) total=\d+ms max=(\d+)ms mean=(\d+)us",
+         "Metal callbacks={} max_ms={} mean_us={}"),
+    ):
+        hits = re.findall(r"PIPA MTL: " + pattern, log)
+        if hits:
+            print(message.format(*hits[-1]))
+
+
+def report(path, display_only=False):
     log = path.read_text(errors="replace")
-    print(f"== {path.parent.name}/{path.name} ==")
+    if not display_only:
+        print(f"== {path.parent.name}/{path.name} ==")
     for process in ("backboardd", "SpringBoard"):
         starts = len(re.findall(rf"^exec {process}$", log, re.M))
         print(f"{process} launches={starts} crashes={log.count('CRASH ' + process + '[')}")
@@ -103,6 +180,9 @@ def report(path):
             median(int(x[1]) for x in fliptimes)/1000,
             median(int(x[2]) for x in fliptimes)/1000,
             fliptimes[-1][3], fliptimes[-1][4]))
+    air_report(log)
+    if display_only:
+        return
     flips = re.findall(r"SWEET FB: (\d+) page flips", log)
     if flips:
         print(f"Hardware page flips total={sum(map(int, flips))} windows={len(flips)}")
@@ -188,7 +268,13 @@ def report(path):
 
 
 if __name__ == "__main__":
-    if not sys.argv[1:]:
-        raise SystemExit("usage: pipa-report.py sweetlog.txt [...]")
-    for arg in sys.argv[1:]:
-        report(Path(arg))
+    args = sys.argv[1:]
+    display_only = args[:1] == ["--display"]
+    if display_only:
+        args = args[1:]
+    if not args:
+        raise SystemExit("usage: pipa-report.py [--display] sweetlog.txt [...]")
+    for index, arg in enumerate(args, 1):
+        if display_only:
+            print(f"== Display capture {index} ==")
+        report(Path(arg), display_only)

@@ -1,0 +1,160 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -155,6 +155,27 @@
+ #include <kern/task.h>
+ #include <sys/proc.h>
+ 
++/* (0187) Interval counts for Air, updated under fLock. Measure compositor
++ * arrivals and accepted display requests separately. These timestamps
++ * precede scanout. Keep long gaps (including idle time) in a separate bin.
++ */
++struct AirIntervals {
++	uint64_t last;
++	uint32_t bins[5];
++
++	void record(uint64_t now)
++	{
++		if (last && now >= last) {
++			uint64_t ns;
++			absolutetime_to_nanoseconds(now - last, &ns);
++			unsigned slot = ns < 12000000 ? 0 : ns < 21000000 ? 1 :
++			    ns < 30000000 ? 2 : ns < 45000000 ? 3 : 4;
++			++bins[slot];
++		}
++		last = now;
++	}
++};
++
+ enum {
+ 	kSweetFBGetLayerDefaultSurface  = 3,
+ 	kSweetFBSwapBegin               = 4,
+@@ -333,6 +354,8 @@
+ 	void settleFlip(void);
+ 	IOReturn scan(void *request);
+ 	uint32_t      fStatFlips, fStatFlipWaits;
++	AirIntervals  fArrivals, fRequests;
++	uint32_t      fNoTarget, fNoLatch, fNoSubmit;
+ 
+ 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+ 	void addClient(IOMobileFramebufferUserClient *client);
+@@ -598,6 +621,9 @@
+ 	fFlipCount = fPixels != 0 ? sweet_flip_init(fPhys, fRowBytes, fHeight, &fFlipStride, fFlipPA, fFlipVA) : 0;
+ 	fGpuBlitState = 0;
+ 	fGpuBlitFlips = 0;
++	bzero(&fArrivals, sizeof(fArrivals));
++	bzero(&fRequests, sizeof(fRequests));
++	fNoTarget = fNoLatch = fNoSubmit = 0;
+ 	fLastSwapAbs = 0;
+ 	nanoseconds_to_absolutetime(45ull * NSEC_PER_MSEC, &fAnimBoostGapAbs);
+ 	/* 0175/0181: Air snapshot + 4-core parallel bilinear scaler (both flip and non-flip paths). */
+@@ -825,6 +851,16 @@
+ 			/* (xnu 0156) */
+ 			IOLog("SWEET FB: %u page flips, %u of them frames the GPU scaled (%u frames waited for the last flip to be taken)\n",
+ 			    fb->fStatFlips, fb->fStatGPU, fb->fStatFlipWaits);
++			if (fb->fAirSnap && (fb->fStatSwaps || fb->fStatFlips || fb->fNoTarget ||
++			    fb->fNoLatch || fb->fNoSubmit)) {
++				uint32_t *a = fb->fArrivals.bins, *r = fb->fRequests.bins;
++				IOLog("SWEET FB: Air gaps ms 12/21/30/45 in %u/%u/%u/%u/%u out %u/%u/%u/%u/%u "
++				    "noTarget %u latchTimeout %u rejected %u\n", a[0], a[1], a[2], a[3], a[4],
++				    r[0], r[1], r[2], r[3], r[4], fb->fNoTarget, fb->fNoLatch, fb->fNoSubmit);
++				bzero(a, sizeof(fb->fArrivals.bins));
++				bzero(r, sizeof(fb->fRequests.bins));
++				fb->fNoTarget = fb->fNoLatch = fb->fNoSubmit = 0;
++			}
+ 			fb->fStatFlips = fb->fStatFlipWaits = fb->fStatGPU = 0;
+ 		}
+ 		fb->fStatSince = now;
+@@ -986,10 +1022,23 @@
+ 					waited_us += 100;
+ 				}
+ 				if (waited_us != 0) {
++					IOLockLock(fLock);
+ 					fStatFlipWaits++;
++					IOLockUnlock(fLock);
+ 				}
+ 			}
+ 		}
++		/* A bridge may still own the spare buffer. Never paint a full
++		 * Air frame into the active or pending scanout on exhaustion.
++		 * Retain the latest swap and retry on the next tick. */
++		const bool airFlip = fullCover && fAirSnap != NULL;
++		if (airFlip && target < 0 && gpuFrame < 0) {
++			IOLockLock(fLock);
++			++fNoTarget;
++			fDirty = true;
++			continue;
++		}
++		bool queued = false;
+ 		bool shown;
+ 		bool gpuBlitUsed = false;
+ 		bool fast = fAdaptive && sweet_touch_boost_active();
+@@ -1013,6 +1062,10 @@
+ 						if (sweet_flip(fFlipPA[flipTo], fFlipStride)) {
+ 							fFlipPending = flipTo;
+ 							fStatFlips++;
++							queued = true;
++							if (airFlip && fStatsAbs && !fPowerOff) {
++								fRequests.record(mach_absolute_time());
++							}
+ 							if (gpuFrame >= 0) {
+ 								for (int f = 0; f < 3; f++) {
+ 									if (f != flipTo && fFlipOwner[f] == SWEET_SCAN_READY &&
+@@ -1024,6 +1077,8 @@
+ 							} else if (gpuBlitUsed) {
+ 								fStatGPU++;
+ 							}
++						} else if (airFlip) {
++							++fNoSubmit;
+ 						}
+ 						fFlipOwner[flipTo] = SWEET_SCAN_FREE;
+ 						IOLockUnlock(fLock);
+@@ -1032,6 +1087,7 @@
+ 					IOLockUnlock(fLock);
+ 					if (waited_us >= 50000) {
+ 						IOLockLock(fLock);
++						if (airFlip) ++fNoLatch;
+ 						if (gpuFrame < 0) {
+ 							fFlipOwner[flipTo] = SWEET_SCAN_FREE;
+ 						}
+@@ -1042,7 +1098,9 @@
+ 					waited_us += 100;
+ 				}
+ 				if (waited_us != 0) {
++					IOLockLock(fLock);
+ 					fStatFlipWaits++;
++					IOLockUnlock(fLock);
+ 				}
+ 			} else if (gpuFrame < 0) {
+ 				IOLockLock(fLock);
+@@ -1055,6 +1113,13 @@
+ 			IODelay(200);   /* (0182) tighter GPU fence retry (was 500 us) */
+ 		}
+ 		IOLockLock(fLock);
++		/* Writing pixels without a successful flip does not present a frame.
++		 * The record stays in fPending until a newer swap replaces it.
++		 * Avoid an immediate retry loop when the display stops responding. */
++		if (airFlip && shown && !queued) {
++			fDirty = true;
++			continue;
++		}
+ 		if (shown) {
+ 			fV2BusyRetries = 0;
+ 			fRefinePending = fast && gpuFrame < 0;
+@@ -1538,6 +1603,9 @@
+ 	memcpy(fPending, rec, SWEET_FB_SWAP_REC_SIZE);
+ 	fDirty = true;
+ 	fStatSwaps++;                   /* (xnu 0148) */
++	if (fFlipCount == 3 && fAirSnap && fStatsAbs && !fPowerOff) {
++		fArrivals.record(mach_absolute_time());
++	}
+ 	if (fFlushTicks == 1 && !fPowerOff) {
+ 		fPresentWanted = true;
+ 		IOLockWakeup(fLock, &fPresentWanted, true);
+@@ -2192,6 +2260,7 @@
+ 			IOLockLock(fFB->fLock);
+ 			if (off != fFB->fPowerOff) {
+ 				fFB->fPowerOff = off;
++				fFB->fArrivals.last = fFB->fRequests.last = 0;
+ 				fFB->fFadeStep = 0;
+ 				fFB->fDirty = true;     /* on: redraw the latest frame */
+ 				fFB->fLightWanted = !off;       /* (0151) and then the light */
