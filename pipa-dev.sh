@@ -109,6 +109,7 @@ cmd_build() {
       CMDLINE="${CMDLINE/ sweetnull=backboardd,SpringBoard/}"
       CMDLINE+=" air_edge=30 air_phase=7200"
       if [[ "$profile" == air-flip ]]; then
+        CMDLINE="${CMDLINE/sweetgpulevel=6/sweetgpulevel=7}"
         CMDLINE+=" pipa_flip=1"
       fi
       [[ "$CMDLINE" != *"net_trace="* && "$CMDLINE" != *"sweettouch_debug=1"* ]] || return 1

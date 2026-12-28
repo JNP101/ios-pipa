@@ -2,6 +2,68 @@
 
 ## 2026-12-25 — iPadOS 16.7.16 on the Tianma Pad 6
 
+### 2026-12-28 — Air Flip 0184 + 0185: Adreno 650 2D Hardware Bilinear Blitter, 670 MHz GPU & Smart Animation Boost Verified
+
+* **Patch 0184 (`bc24a2c`, CI `52147971186` `macos-15-intel`, image SHA256
+  `df83167b14b988e9f79c42c2bd7b749581626f37ca37724784669f25fee72a3f`):**
+  1. `bsd/dev/sweet_display.c`: switched `pipa` triple-buffered flip stride
+     to 64-byte-aligned `7232` (`113 * 64`, `20,840,448` bytes = `0x13e0000`,
+     fits both `cont_splash` and `0xd0000000..0xd1500000`) with row-by-row
+     `7200 -> 7232` self-test and restore.
+  2. `bsd/dev/sweet_gpu.c`: added Adreno 650 `CP_BLIT` (`RM6_BLIT2DSCALE`)
+     40-dword bilinear scaler IB emitter (`sweet_gpu_blit_emit`), 16-slot
+     256-byte IB ring (`sweet_gpu_blit_submit`), and boot-time
+     `64x64 -> 128x128` 4-quadrant + bilinear-seam self-test.
+  3. `iokit/Kernel/arm/SweetGPU.cpp`: permanently mapped `fFlipPA[0..2]` in
+     `core_space` and added a 4-slot LRU IOSurface cache (`100%` hit rate on
+     `backboardd`'s ping-pong surfaces) + automatic CPU fallback.
+  4. `iokit/Kernel/arm/SweetFramebuffer.cpp`: immediate `AppleCLCD::swap()`
+     `presentThread` wakeup at `60 Hz`, single-ring GPU serialization
+     (`Turnip render -> 2D blit` without CPU `v2Fence` spin or `dc civac`).
+  * **Hardware verification (`work-ipsw/boot-log-YPVwMjrO/sweetlog.txt`,
+    flush #174):** `pipa self-test PASSED (4600/6900 us, rows of 7232)`;
+    `2D blit self-test PASSED` (`tl=0xffff0000 tr=0xff00ff00 bl=0xff0000ff
+    br=0xffffffff h=0xffbf4000/0xff40bf00 v=0xffbf0040/0xff4000bf`);
+    `866/868` (`99.8%`) GPU-scaled flips, `872/880` (`99.1%`) panel delivery,
+    `0` races, `sweet fb` CPU dropped from `108–168%` to `< 1%`, `0`
+    `DeviceLost`, `0` faults, `1.5–1.6 ms` idle blit. Identified two next
+    wins from the log: governor clocked Gold/Prime down to `1.1–2.1 GHz`
+    during momentum animations without boost, and live Pad 6 DT
+    (`opp-670000000`, `opp-level=320`) supports `670 MHz` GPU.
+* **Patch 0185 (`8f7706f`, CI `52165125384`, image SHA256
+  `fc715f49481e67dca20a421496e91ae06cac3be17647f222dc6bd796a659945b`):**
+  1. `bsd/dev/sweet_gpu.c`: added optional SM8250-AC level 7 (`670 MHz`,
+     `vlvl 320`) with safe clamping; `pipa-dev.sh` `air-flip` uses
+     `sweetgpulevel=7`.
+  2. `bsd/dev/sweet_cpufreq.c`: monotonic `boost_until` so short animation
+     boosts never truncate longer `250 ms` touch boosts.
+  3. `iokit/Kernel/arm/SweetFramebuffer.cpp`: smart animation-only CPU boost
+     (`80 ms` only when consecutive swaps arrive `< 45 ms` apart, i.e.
+     `>= 22 FPS`; static screens & 10 Hz cursors remain unboosted).
+  4. `iokit/Kernel/arm/SweetGPU.cpp`: `100 us` blit fence polling + split
+     `render` vs `blit` microsecond logging.
+  * **Hardware verification (`work-ipsw/boot-log-PZqnSHBR/sweetlog.txt`,
+    flush #476, ~13 min stress test):**
+    * **GPU 670 MHz verified:** `gpu level 7: 670000 kHz, rail 320 -> vote
+      0x1400608`; `THE GPU IS KEPT ON (670 MHz)`; GPU temp `45–56 °C`.
+    * **Display pipeline solved:** **`10,433 / 10,435` (`99.98%`) GPU
+      2D-scaled flips**, **`10,437 / 10,480` (`99.59%`) panel delivery**,
+      **`0` races**, **`0` `DeviceLost`**, **`0` SMMU faults**, **`0`
+      recoveries**, **`0` CPU fallbacks**, **`0` crashes**.
+    * **Exact split timing (174 samples):** Turnip 3D `render_us` median
+      **`6.97 ms`** (`avg 6.55 ms`), Adreno 2D `blit_us` median
+      **`1.39 ms`** (`min 1.06 ms`, `avg 1.48 ms` — 5.8× faster than `0183`
+      4-core CPU scaling at `< 1%` CPU).
+    * **Active FPS & power:** heavy app switching (`SpringBoard`,
+      `Preferences`, `Photos`, `Files`) ran **`46–50.1 FPS`** (`501/505`,
+      `481/481`, `468/470`, Gold `2.41 GHz` / Prime `3.19 GHz`), while 10 Hz
+      idle cursor windows stayed completely unboosted (`silver 493–578 MHz`,
+      `gold 722–762 MHz`, `prime 844–877 MHz`, `44.8 °C`, `1.5 ms` blit).
+      Battery `93% -> 91%` (`27–31 °C`, 131/131 valid Gen4 temp samples).
+    * User confirmed visibly smoother feel immediately. Remaining per-frame
+      budget (`~7 ms` GPU + `~50–65%` single-thread CPU in `backboardd`) is
+      now entirely inside userland `SweetMetal2` (`HotMetal2` + Turnip).
+
 ### 2026-12-28 — Air Flip 0182 → 0183: DeviceLost Root-Caused & Fixed, Zero-Snapshot Direct Scale Reaches 57.8 FPS
 
 * **Patch 0182 (`3cba871`, CI `52133717394` `macos-15`):** Work-stealing
