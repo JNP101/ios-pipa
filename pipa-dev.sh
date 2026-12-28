@@ -226,27 +226,8 @@ cmd_cycle() {
 }
 
 cmd_watch_xnu() {
-  local repo="JNP101/ios-pipa"
-  echo "Watching & auto-retrying xnu.yml on $repo until success..."
-  while true; do
-    local line id status conclusion
-    line="$(gh run list -R "$repo" -w xnu.yml -L 1 --json databaseId,status,conclusion --jq '.[0] | "\(.databaseId) \(.status) \(.conclusion)"')"
-    read -r id status conclusion <<< "$line"
-    echo "[$(date +%H:%M:%S)] run=$id status=$status conclusion=${conclusion:-none}"
-    if [[ "$status" == "completed" && "$conclusion" == "success" ]]; then
-      echo "Build succeeded! Downloading artifact to xnu/out-patched/ ..."
-      mkdir -p xnu/out-patched
-      gh run download "$id" -R "$repo" -D xnu/out-patched
-      echo "Done! Artifact saved in xnu/out-patched/"
-      return 0
-    elif [[ "$status" == "completed" ]]; then
-      echo "Run failed/cancelled ($conclusion). Retrying in 10s..."
-      sleep 10
-      gh workflow run xnu.yml -R "$repo"
-    else
-      sleep 120
-    fi
-  done
+  # Follow or start the Air build on its own branch, without a second polling loop.
+  exec ./pipa-build
 }
 
 case "${1:-}" in

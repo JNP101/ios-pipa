@@ -10,6 +10,7 @@ xnu/out-*/
 __pycache__/
 # build outputs and device logs: CI artifacts, boot images, pulled kernel logs
 logs/
+/work-ipsw/
 *.img
 *.simg
 *.zip

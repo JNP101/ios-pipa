@@ -1,0 +1,306 @@
+#!/usr/bin/env python3
+"""Build Air Flip on GitHub, then verify and package it on this Linux machine."""
+import argparse
+import datetime
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parent
+STATE = ROOT / 'work-ipsw' / 'builds'
+LOG = STATE / 'build.log'
+UNIT = 'pipa-build.service'
+REPO = 'JNP101/ios-pipa'
+BRANCH = 'pipa-air-11'
+HOSTS = {'xnu': ('macos-15-intel', 'macos-15', 'macos-26'),
+         'metal2': ('macos-26', 'macos-15')}
+FIELDS = 'databaseId,attempt,headBranch,headSha,status,conclusion,workflowName'
+
+
+def log(message):
+    line = f"{datetime.datetime.now():%Y-%m-%d %H:%M:%S}  {message}"
+    with LOG.open('a') as file:
+        print(line, file=file)
+    print(line, flush=True)
+
+
+def command(*args, cwd=ROOT, timeout=90):
+    return subprocess.run(args, cwd=cwd, text=True, check=True, stdout=subprocess.PIPE,
+                          timeout=timeout).stdout.strip()
+
+
+def read_gh(*args):
+    # Only reads are safe to repeat after a network timeout.
+    for delay in (10, 30, 90, 180, None):
+        try:
+            return json.loads(command('gh', *args))
+        except (subprocess.SubprocessError, json.JSONDecodeError):
+            if delay is None:
+                raise
+            log(f'GitHub read failed, retrying in {delay}s')
+            time.sleep(delay)
+
+
+def recent(workflow):
+    return read_gh('run', 'list', '-R', REPO, '-w', workflow+'.yml', '-b', BRANCH,
+                   '-L', '20', '--json', FIELDS)
+
+
+def capacity_failure(run):
+    if run['conclusion'] != 'failure':
+        return False
+    build = next((j for j in run['jobs'] if j['name'] == 'build'), None)
+    if not build or build['steps'] or build['conclusion'] not in ('cancelled', 'failure'):
+        return False
+    annotations = read_gh('api', f"repos/{REPO}/check-runs/{build['databaseId']}/annotations")
+    return any('not acquired by runner' in item['message'].lower() for item in annotations)
+
+
+def dispatch(workflow, sha, host):
+    head = read_gh('api', f'repos/{REPO}/branches/{BRANCH}')['commit']['sha']
+    if head != sha:
+        raise RuntimeError(f'{BRANCH} moved, restart for the new commit')
+    log(f'Requesting {workflow} on {host}')
+    result = command('gh', 'workflow', 'run', workflow+'.yml', '-R', REPO, '--ref', BRANCH,
+                     '-f', f'build_host={host}')
+    match = re.search(r'/actions/runs/(\d+)', result)
+    if not match:
+        raise RuntimeError('Missing run URL. Check gh run list before restarting.')
+    return int(match[1])
+
+
+def build(workflow, sha, attempts):
+    previous = ''
+    for n in range(attempts):
+        runs = recent(workflow)
+        active = next((r for r in runs if r['status'] != 'completed'), None)
+        if active and active['headSha'] != sha:
+            raise RuntimeError(f"{workflow} busy on another commit (run {active['databaseId']})")
+        done = next((r for r in runs if r['headSha'] == sha and r['conclusion'] == 'success'), None)
+        existing = active or done
+        run_id = (existing['databaseId'] if existing else
+                  dispatch(workflow, sha, HOSTS[workflow][n % len(HOSTS[workflow])]))
+        url = f'https://github.com/{REPO}/actions/runs/{run_id}'
+        log(f'{workflow} {n+1}/{attempts} {url}')
+        while True:
+            run = read_gh('run', 'view', str(run_id), '-R', REPO, '--json', FIELDS+',jobs')
+            if (run['headBranch'], run['headSha'], run['workflowName']) != (BRANCH, sha, workflow):
+                raise RuntimeError(f'Run identity mismatch at {url}')
+            if run['status'] == 'completed':
+                if run['conclusion'] == 'success':
+                    log(f'{workflow} succeeded, run {run_id} attempt {run["attempt"]}')
+                    return run_id
+                if not capacity_failure(run):
+                    raise RuntimeError(f'{workflow} {run["conclusion"]}, inspect {url}')
+                if n+1 == attempts:
+                    raise RuntimeError(f'No macOS runner after {attempts} attempts, {url}')
+                log('No runner allocated, switching hosts in 60s')
+                time.sleep(60)
+                break
+            step = next((s['name'] for j in (run.get('jobs') or []) for s in (j.get('steps') or [])
+                         if s['status'] == 'in_progress'), run['status'])
+            if step != previous:
+                log(f'{workflow} {run_id} {step}')
+                previous = step
+            time.sleep(60)
+
+
+def artifact(name, run_id):
+    target = STATE / f'{name}-{run_id}'
+    if not target.exists():
+        for trial in range(3):
+            with tempfile.TemporaryDirectory(dir=STATE) as td:
+                path = Path(td) / 'download'
+                try:
+                    command('gh', 'run', 'download', str(run_id), '-R', REPO, '-n', name,
+                            '-D', path, timeout=600)
+                except subprocess.SubprocessError:
+                    if trial == 2:
+                        raise
+                    time.sleep(30)
+                    continue
+                command('sha256sum', '--strict', '-c', 'SHA256SUMS', cwd=path)
+                path.rename(target)
+                break
+    command('sha256sum', '--strict', '-c', 'SHA256SUMS', cwd=target)
+    return target
+
+
+def metal_artifact(sha, attempts):
+    # The CA probe is built locally, outside the Metal2 workflow.
+    last = next((r for r in recent('metal2') if r['conclusion'] == 'success'), None)
+    if last:
+        changed = subprocess.run(['git', 'diff', '--quiet', last['headSha'], sha, '--',
+                                  '.github/workflows/metal2.yml', 'userland/metal2',
+                                  ':(exclude)userland/metal2/probe'], cwd=ROOT).returncode
+        if changed == 0:
+            log(f"Reusing unchanged Metal2 from {last['databaseId']}")
+            try:
+                return artifact('sweet-metal2', last['databaseId'])
+            except subprocess.CalledProcessError as exc:
+                if exc.cmd[0] != 'gh' or last['headSha'] == sha:
+                    raise
+                log('Previous Metal2 unavailable, requesting a fresh build')
+    return artifact('sweet-metal2', build('metal2', sha, attempts))
+
+
+def check(ok, reason):
+    if not ok:
+        raise RuntimeError(reason)
+
+
+def verify(out, metal, version):
+    sys.path.insert(0, str(ROOT / 'tools'))
+    import adt
+    image = out/'pipa-ipad67-air-flip.img'
+    buf = image.read_bytes()
+    payload = (out/'payload-ipad67-air-flip.bin').read_bytes()
+    check(buf[:8] == b'ANDROID!' and payload[:8] == b'SWEETXNU', 'Bad boot header')
+    size, _, ramdisk = struct.unpack_from('<III', buf, 8)
+    page = struct.unpack_from('<I', buf, 36)[0]
+    check(page == 2048 and ramdisk == len(payload), 'Unexpected boot layout')
+    pos = page + ((size+page-1)//page)*page
+    check(buf[pos:pos+ramdisk] == payload and buf[page:page+size] == (out/'kernel_with_dtb').read_bytes(),
+          'Shim or payload mismatch')
+    args = payload[72:680].split(b'\0')[0]
+    check(len(args) <= 607 and {b'sweetfb_hz=60', b'sweetfb_air=1', b'sweetmtl=2',
+          b'sweetgpulevel=7', b'pipa_flip=1'} <= set(args.split()), 'Unexpected Air Flip settings')
+    check(not any(k in args for k in [b'net_trace=', b'sweettouch_debug=1', b'pscale.dylib']),
+          'Unexpected diagnostic flags')
+    pos, length = struct.unpack_from('<QQ', payload, 0x20)
+    tree = payload[pos:pos+length]
+    check(tree == (out/'pipa-ipad67-air-flip.adt').read_bytes(), 'Device tree mismatch')
+    root, _ = adt.parse(tree)
+    def child(node, name):
+        return next(x for x in node.children if x.name == name)
+    def value(node, key):
+        return int.from_bytes(node.prop(key), 'little')
+    screen = child(child(root, 'arm-io'), 'disp0')
+    chosen = child(root, 'chosen')
+    check((value(screen, 'canvas-width'), value(screen, 'canvas-height'), value(chosen, 'display-scale'))
+          == (1540, 2464, 2) and value(chosen, 'dram-base') >= 2**32, 'Air scale or memory mismatch')
+    for file in ('HotMetal2', 'libvulkan_freedreno.dylib', 'Info.plist'):
+        check((metal/'SweetMetal2.bundle'/file).read_bytes() in tree, f'Missing {file}')
+    check((out/'pca.dylib').read_bytes() in tree, 'Missing CA probe')
+    check(b'Air gpu2d %u render' in payload and b'2D blit self-test' in payload, 'Missing GPU blit')
+    if version >= 187:
+        check(b'Air gaps ms 12/21/30/45' in payload, 'Missing flip pacing counters')
+    return image, hashlib.sha256(buf).hexdigest()
+
+
+def package(sha, kernel, metal, run_id):
+    patches = command('git', 'ls-tree', '--name-only', sha, 'xnu/patches/')
+    version = max(map(int, re.findall(r'^xnu/patches/(\d+)-', patches, re.M)))
+    log(f'Packaging Air {version}, local build log {STATE/"pack.log"}')
+    with tempfile.TemporaryDirectory(dir=STATE) as tmp:
+        base = Path(tmp)
+        out = base/'shim/out'
+        out.mkdir(parents=True)
+        (base/'xnu/out-flip').mkdir(parents=True)
+        (base/'userland/metal2').mkdir(parents=True)
+        for link in ('research', 'tools', 'sweet-audio', 'sweet-bt', 'sweet-userland'):
+            (base/link).symlink_to(ROOT/link)
+        (base/'xnu/out-flip/xnu-kernel').symlink_to(kernel)
+        (base/'sweet-metal2').symlink_to(metal)
+        shutil.copytree(ROOT/'userland/metal2/probe', base/'userland/metal2/probe')
+        shutil.copyfile(ROOT/'pipa-dev.sh', base/'pipa-dev.sh')
+        for f in ('kernel_with_dtb', 'pipa-files-local.txt'):
+            shutil.copyfile(ROOT/'shim/out'/f, out/f)
+        with (STATE/'pack.log').open('w') as details:
+            subprocess.run(['bash', 'pipa-dev.sh', 'build-air-flip'], cwd=base,
+                           env=dict(os.environ, PIPA_CA_TIMING='1'), stdout=details,
+                           stderr=subprocess.STDOUT, check=True, timeout=300)
+        image, digest = verify(out, metal, version)
+        dest = ROOT/'shim/out'/f'pipa-ipad67-air-{version}.img'
+        if dest.exists():
+            dest = dest.with_name(f'{dest.stem}-{run_id}.img')
+        os.link(image, dest)  # Atomic, never replaces a known-good image.
+        (STATE/f'{run_id}.sha256').write_text(f'{digest}  {dest.relative_to(ROOT)}\n')
+        return f'READY {dest.relative_to(ROOT)} SHA256 {digest}'
+
+
+def worker(attempts):
+    with (STATE/'lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        sha = read_gh('api', f'repos/{REPO}/branches/{BRANCH}')['commit']['sha']
+        log(f'Start {REPO} {BRANCH} {sha}')
+        command('git', 'cat-file', '-e', sha+'^{commit}')
+        for f in ('pipa-dev.sh', 'shim/out/kernel_with_dtb','shim/out/pipa-files-local.txt'):
+            check((ROOT/f).is_file(), f'Missing local input {f}')
+        if 'PIPA_WIFI_MAC:?' in (ROOT/'pipa-dev.sh').read_text() and not os.environ.get('PIPA_WIFI_MAC'):
+            raise RuntimeError('Set PIPA_WIFI_MAC before building')
+        check_inputs(sha)
+        run_id = build('xnu', sha, attempts)
+        record = STATE/f'{run_id}.sha256'
+        if record.exists():
+            command('sha256sum', '-c', record)
+            return 'READY '+record.read_text().strip()
+        kernel = artifact('xnu-kernel', run_id)
+        metal = metal_artifact(sha, attempts)
+        check_inputs(sha)
+        return package(sha, kernel, metal, run_id)
+
+
+def check_inputs(sha):
+    for src in ('tools/mkadt.py', 'tools/mkpayload.py', 'tools/adt.py',
+                'tools/root-files/pipa-ca.txt', 'tools/root-files/mgcache-reset.txt',
+                'tools/root-files/aegir-off.txt', 'userland/metal2/probe/build.sh',
+                'userland/metal2/probe/ca_status.c'):
+        check(command('git', 'rev-parse', sha+':'+src) == command('git', 'hash-object', src),
+              f'Local {src} differs from the requested commit')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('action', choices=['start', 'status', 'log', 'stop', 'run'], nargs='?', default='start')
+    parser.add_argument('--tries', type=int, choices=range(1,25), metavar='1..24', default=8,
+                        help='maximum attempts per workflow on runner shortage (default 8)')
+    opts = parser.parse_args()
+    if opts.action == 'run':
+        os.umask(0o077)
+        STATE.mkdir(parents=True, exist_ok=True)
+        try:
+            result = worker(opts.tries)
+        except BlockingIOError:
+            sys.exit('Already running')
+        except Exception as exc:
+            result = f'FAILED {exc}'
+        log(result)
+        if shutil.which('notify-send'):
+            try:
+                subprocess.run(['notify-send', 'Air Flip', result], timeout=10)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        return int(result.startswith('FAILED'))
+    if opts.action == 'status':
+        subprocess.run(['systemctl', '--user', 'is-active', UNIT], stderr=subprocess.DEVNULL)
+        if LOG.exists():
+            print('\n'.join(LOG.read_text().splitlines()[-5:]))
+        return 0
+    if opts.action == 'log':
+        if not LOG.exists():
+            sys.exit('No builds yet')
+        return subprocess.call(['tail', '-n', '40', '-F', LOG])
+    if opts.action == 'stop':
+        print('Stopping local retries only. Any already dispatched GitHub job will continue.')
+        return subprocess.call(['systemctl','--user','stop',UNIT])
+    if subprocess.run(['systemctl','--user','is-active','--quiet',UNIT]).returncode == 0:
+        print('Already running. Use ./pipa-build status')
+        return 0
+    env = ['--setenv=PIPA_WIFI_MAC'] if 'PIPA_WIFI_MAC' in os.environ else []
+    return subprocess.call(['systemd-run', '--user', '--collect', '--unit='+UNIT, *env,
+                            '--working-directory='+str(ROOT), sys.executable,
+                            str(Path(__file__).resolve()), 'run', '--tries', str(opts.tries)])
+
+
+if __name__ == '__main__':
+    sys.exit(main())

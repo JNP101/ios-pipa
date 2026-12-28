@@ -2,6 +2,33 @@
 
 ## 2026-12-25 — iPadOS 16.7.16 on the Tianma Pad 6
 
+### 2026-12-28 — Unattended Air Flip builds on Linux
+
+* Run `./pipa-build` once from the repo. The local systemd user service
+  watches GitHub independently of the terminal. A running user session,
+  network, authenticated gh CLI, the branch commit in local Git and local
+  firmware/manifest/shim inputs are required. With the public pipa-dev.sh
+  export PIPA_WIFI_MAC locally before starting. Never commit its value.
+  `./pipa-build run` runs in the foreground without systemd.
+* Use `./pipa-build status` for progress, `./pipa-build log` to follow
+  the log, or `./pipa-build stop` to stop local retries. This leaves
+  any dispatched GitHub job alone. Run again to rejoin an active build.
+  Logs and checksums are in work-ipsw/builds/. Desktop notifications
+  are best effort. No SSH, fastboot or tablet changes.
+* The target is the pushed JNP101/ios-pipa pipa-air-11 head. No local
+  edits are pushed. Only explicitly confirmed runner acquisition failures
+  trigger host rotation, with eight attempts per workflow by default
+  (`./pipa-build start --tries 4` to change it). A compile error,
+  cancellation, conflicting run or revision change stops retries.
+  Existing successful runs of the same commit can be reused. A matching
+  Metal2 version is also reused if only the local probe changed.
+* The verified image is saved as shim/out/pipa-ipad67-air-N.img where N
+  is the patch number. An occupied filename gets a run ID suffix.
+  The timing probe is enabled for tests. Use `python3 tools/pipa-build-test.py`
+  for offline controller tests. Repacked 0186 in temporary storage and
+  verified the boot header, Air settings, payload, device tree, Metal2
+  bundle and checksum. The original image stays untouched.
+
 ### 2026-12-28 16:07 Bangkok — Resume at Air 0187 CI
 
 * Latest device-tested image is **Air 0186**. User reports a normal image,
