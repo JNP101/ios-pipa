@@ -147,7 +147,39 @@ def air_report(log):
             print(message.format(*hits[-1]))
 
 
-def report(path, display_only=False):
+def metal_windows(log):
+    """Yield complete Metal counter snapshots, timed from probe startup."""
+    keys = (
+        r"S c(\d+)/(\d+) d(\d+) p\d+ x\d+ R(\d+) D(\d+)",
+        r"G commit-to-complete n=(\d+) total=(\d+)ms",
+        r"T pipeline n=(\d+) total=(\d+)ms",
+        r"J scheduled wait n=\d+ total=(\d+)ms",
+        r"J texpool hit=(\d+) miss=(\d+)",
+        r"V cache hit(\d+) miss(\d+)",
+    )
+    chunks = re.split(r"PIPA CA: === TELEMETRY t=(\d+) ===", log)
+    for stamp, block in zip(chunks[1::2], chunks[2::2]):
+        matches = [re.search("PIPA MTL: " + key, block) for key in keys]
+        if all(matches):
+            yield int(stamp), tuple(int(n) for m in matches for n in m.groups())
+
+
+def metal_timing(log):
+    previous = None
+    for t, counters in metal_windows(log):
+        if previous:
+            start, old = previous
+            delta = [a-b for a, b in zip(counters, old)]
+            if t > start and min(delta) >= 0 and delta[5]:
+                commits, failed, _, passes, draws, callbacks, ms, states, creation, wait, hits, misses, _, cold = delta
+                print(f"Metal t={start}..{t}s commits={commits} failed={failed} passes={passes} "
+                      f"draws={draws} callbacks={callbacks} avg_callback_ms={ms/callbacks:.2f} "
+                      f"new_pipelines={states} creation_ms={creation} scheduled_wait_ms={wait} "
+                      f"texture_hits={hits} misses={misses} shader_misses={cold}")
+        previous = (t, counters)
+
+
+def report(path, display_only=False, timing=False):
     log = path.read_text(errors="replace")
     if not display_only:
         print(f"== {path.parent.name}/{path.name} ==")
@@ -155,7 +187,11 @@ def report(path, display_only=False):
         starts = len(re.findall(rf"^exec {process}$", log, re.M))
         print(f"{process} launches={starts} crashes={log.count('CRASH ' + process + '[')}")
     metal = re.findall(r"PIPA CA: t=(\d+) .*? c(\d+)/(\d+) d(\d+) .*? D(\d+)", log)
-    if metal:
+    last = next(reversed(list(metal_windows(log))), None)
+    if last and (not metal or last[0] > int(metal[-1][0])):
+        t, c = last
+        print(f"Metal last sample t={t}s commits={c[0]} failed={c[1]} completed={c[2]} draws={c[4]}")
+    elif metal:
         print("Metal last sample t={}s commits={} failed={} completed={} draws={}".format(*metal[-1]))
     print(f"DeviceLost log mentions={log.count('DeviceLost')}")
     windows = [(int(a), int(b), float(ms)) for a, b, ms in re.findall(
@@ -181,6 +217,8 @@ def report(path, display_only=False):
             median(int(x[2]) for x in fliptimes)/1000,
             fliptimes[-1][3], fliptimes[-1][4]))
     air_report(log)
+    if timing:
+        metal_timing(log)
     if display_only:
         return
     flips = re.findall(r"SWEET FB: (\d+) page flips", log)
@@ -269,12 +307,13 @@ def report(path, display_only=False):
 
 if __name__ == "__main__":
     args = sys.argv[1:]
-    display_only = args[:1] == ["--display"]
+    timing = args[:1] == ["--timing"]
+    display_only = timing or args[:1] == ["--display"]
     if display_only:
         args = args[1:]
     if not args:
-        raise SystemExit("usage: pipa-report.py [--display] sweetlog.txt [...]")
+        raise SystemExit("usage: pipa-report.py [--display|--timing] sweetlog.txt [...]")
     for index, arg in enumerate(args, 1):
         if display_only:
             print(f"== Display capture {index} ==")
-        report(Path(arg), display_only)
+        report(Path(arg), display_only, timing)

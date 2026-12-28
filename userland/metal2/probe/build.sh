@@ -20,5 +20,9 @@ case "${1:-mtlprobe}" in
   ca) source=ca_status; output=pca.dylib; flags=(-dylib -install_name /usr/local/lib/pca.dylib) ;;
   *) exit 2 ;;
 esac
-clang -target arm64-apple-ios16.0 -O2 -Wall -Wextra -Werror -fstack-protector-strong -c userland/metal2/probe/"$source".c -o "$tmp/probe.o"
+defines=()
+if [[ "$source" == ca && "${PIPA_CA_TIMING:-0}" == 1 ]]; then
+  defines+=(-DPIPA_CA_TIMING=1)
+fi
+clang -target arm64-apple-ios16.0 -O2 -Wall -Wextra -Werror -fstack-protector-strong "${defines[@]}" -c userland/metal2/probe/"$source".c -o "$tmp/probe.o"
 ld64.lld "${flags[@]}" -arch arm64 -platform_version ios 16.0 16.0 -adhoc_codesign -L"$tmp" "$tmp/probe.o" -lSystem -o "shim/out/$output"

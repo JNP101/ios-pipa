@@ -128,7 +128,8 @@ with tempfile.TemporaryDirectory() as tmp:
                    input=mock.encode(), check=True)
     subprocess.run([binary], check=True, timeout=10)
 
-report = runpy.run_path(str(tools / 'pipa-report.py'))['air_report']
+reports = runpy.run_path(str(tools / 'pipa-report.py'))
+report = reports['air_report']
 data = """SWEET FB: 10.0 s: iOS gave 400 frames (40.0 a second), 399 reached the panel (39.9 a second), 0 waited for the GPU; the copy 6.0 ms on average, 18.6 at most
 SWEET FB: Air gaps ms 12/21/30/45 in 1/2/3/4/5 out 5/4/3/2/1 noTarget 1 latchTimeout 2 rejected 3
 SWEET FB: Air gpu2d 61 render 3000 blit 1000 us races 0 v2waits 0
@@ -143,3 +144,24 @@ for expected in ['fps=39.90', 'rejected=6', 'requests=798 GPU_scaled=796', 'over
                  'p95_combined_ms=17.20', 'Texture pool hit=5 miss=5', '30..<45=8']:
     assert expected in out.getvalue(), expected
 print("Air report checks passed")
+
+
+def snapshot(t, n):
+    return f"""PIPA CA: === TELEMETRY t={t} ===
+PIPA MTL: S c{n}/0 d{n} p8 x2 R{2*n} D{10*n}
+PIPA MTL: T pipeline n=7 total={n}ms max=1ms
+PIPA MTL: G commit-to-complete n={n} total={17*n}ms max=19ms mean=17000us
+PIPA MTL: J scheduled wait n={n} total=1ms max=0ms
+PIPA MTL: J texpool hit={n} miss=1 live=1/1MB
+PIPA MTL: V cache hit9 miss2 wr2
+"""
+
+
+log = snapshot(10, 10) + snapshot(20, 20) + snapshot(30, 20) + snapshot(40, 5)
+out = StringIO()
+with redirect_stdout(out):
+    reports['metal_timing'](log + log + snapshot(50, 9).split('V cache')[0])
+assert out.getvalue().count("avg_callback_ms=17.00") == 2
+assert out.getvalue().count("new_pipelines=0 creation_ms=10") == 2
+assert len(out.getvalue().splitlines()) == 2
+print("Metal interval, idle, reset and truncation checks passed")
