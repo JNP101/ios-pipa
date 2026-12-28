@@ -240,6 +240,8 @@ static bool listed(void)
 		}
 		/* Default Adreno 640 GMEM tiling autotune with concurrent binning off (AdrenoMetal@461a8421); overridable via mtl2-env or mtl2-tu-debug */
 		setenv("TU_DEBUG", "nocb", 0);
+		/* Small framebuffer-fetch passes (1-7 draws) skip GMEM binning overhead; overridable via mtl2-env */
+		setenv("TU_FETCH_GMEM_MIN_DRAWS", "8", 0);
 		/* debugging: Turnip options for this process from /var/local/mtl2-tu-debug (TU_DEBUG), its log to /var/local/turnip-<proc>.log */
 		{
 			char opts[128] = { 0 };

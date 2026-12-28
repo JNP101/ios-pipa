@@ -50,7 +50,33 @@ static Timed gTimeWaitScheduled,gTimeWaitCompleted;
 static Timed gTimeResourceWait;
 static std::atomic<uint64_t> gResourceChecks,gResourceSkipped;
 static Timed gTimeSurfaceFlush;
-static std::atomic<uint64_t> gSurfaceFlushBytes,gSurfaceFlushDuplicates;
+static std::atomic<uint64_t> gSurfaceFlushBytes,gSurfaceFlushDuplicates,gSurfaceFlushSkipped;
+struct SurfaceFlushState {
+ uintptr_t base;
+ size_t span;
+ uint32_t seed,width,height,bpr,format;
+};
+static std::mutex gSurfaceFlushCacheLock;
+static std::unordered_map<uint32_t,SurfaceFlushState> gSurfaceFlushCache;
+static int surfaceFlushMode() {
+ static const int mode=[]{
+  const char *e=getenv("MTL2_SURFACE_FLUSH_MODE");
+  return (e && e[0])?atoi(e):1;
+ }();
+ return mode;
+}
+static bool isBackboarddProcess() {
+ static const bool yes=[]{
+  const char *prog=getprogname();
+  return prog && !strcmp(prog,"backboardd");
+ }();
+ return yes;
+}
+static void invalidateSurfaceFlushCache(uint32_t sid) {
+ if(!sid)return;
+ std::lock_guard<std::mutex> lock(gSurfaceFlushCacheLock);
+ gSurfaceFlushCache.erase(sid);
+}
 struct EncodedWork {uint32_t passes,draws,dispatches,blits;uint64_t pixels;};
 struct CommitRecord {uint64_t committedUs=0,callbackUs=0,ageUs=0;int64_t scheduledUs=-1;uint32_t index=0;EncodedWork work={};};
 static CommitRecord gCommitRing[32];
@@ -204,6 +230,7 @@ static NBBuffer *surfaceBuffer(IOSurfaceRef surface,void *base,size_t bytes) {
  if(!handle){NBLOG(@"native-metal: surface import refused: %@",lastError());return nil;}
  buffer=[NBBuffer new];buffer.handle=handle;buffer.options=MTLResourceStorageModeShared;
  buffer.surfaceOwner=(IOSurfaceRef)CFRetain(surface);
+ if(value.identity && IOSurfaceGetSeed(surface)==0)invalidateSurfaceFlushCache((uint32_t)value.identity);
  if(key) {
   // Bound metadata without retaining old frames. Evicting an association is
   // harmless: its owners still retain the actual import until their own end.
@@ -245,15 +272,15 @@ static uint64_t gTexturePoolBytes;
 static std::atomic<uint64_t> gTexturePoolHits,gTexturePoolMisses;
 static void texturePoolLimits(uint64_t *capBytes,size_t *capCount) {
  const char *prog=getprogname();
- if(prog && !strcmp(prog,"backboardd")){*capBytes=192ull<<20;*capCount=32;}
- else if(prog && !strcmp(prog,"SpringBoard")){*capBytes=64ull<<20;*capCount=24;}
+ if(prog && !strcmp(prog,"backboardd")){*capBytes=256ull<<20;*capCount=128;}
+ else if(prog && !strcmp(prog,"SpringBoard")){*capBytes=96ull<<20;*capCount=64;}
  else{*capBytes=0;*capCount=0;}
 }
 static bool canPoolTextureDesc(const NmbTextureDescriptor &req) {
  const char *prog=getprogname();
  if(!prog || (strcmp(prog,"backboardd")!=0 && strcmp(prog,"SpringBoard")!=0))return false;
  if(req.type!=MTLTextureType2D || req.depth!=1 || req.levels!=1 || req.samples!=1 || req.array_length!=1)return false;
- if(req.width<64 || req.height<64)return false;
+ if(req.width<16 || req.height<16)return false;
  return (req.usage&MTLTextureUsageRenderTarget)!=0 && (req.usage&MTLTextureUsageShaderWrite)==0;
 }
 static NmbTexture *takePooledTexture(const NmbTextureDescriptor &req) {
@@ -422,11 +449,18 @@ NB_RESOURCE_SPI
 @end
 // A command can use many independent imports/views of one IOSurface. Their
 // owners keep the mapping live through this phase. Maintain each exact CPU
-// range once; no address identity or decision is carried into another phase
-// or command, and distinct/partially overlapping ranges retain their calls.
-static void flushSurfaces(NSMutableSet *surfaces) {
+// range once; when useSeedCache is set (pre-commit), skip surfaces whose
+// kernel IOSurface seed and geometry have not changed since their last flush.
+static void flushSurfaces(NSMutableSet *surfaces,bool useSeedCache) {
  if(!surfaces.count)return;
- std::vector<std::pair<uintptr_t,size_t>> ranges;
+ struct Range {
+  uintptr_t base;
+  size_t span;
+  uint32_t sid,seed,width,height,bpr,format;
+  bool operator<(const Range &o) const {return base!=o.base?base<o.base:span<o.span;}
+  bool operator==(const Range &o) const {return base==o.base && span==o.span;}
+ };
+ std::vector<Range> ranges;
  ranges.reserve(surfaces.count);
  const size_t page=(size_t)getpagesize();
  for(id item in surfaces) {
@@ -438,15 +472,38 @@ static void flushSurfaces(NSMutableSet *surfaces) {
   if(!rawBase || !allocation)continue;
   const uintptr_t base=reinterpret_cast<uintptr_t>(rawBase)&~(page-1);
   const size_t span=((reinterpret_cast<uintptr_t>(rawBase)-base)+allocation+page-1)&~(page-1);
-  ranges.emplace_back(base,span);
+  const uint32_t sid=IOSurfaceGetID(surface);
+  const uint32_t seed=sid?IOSurfaceGetSeed(surface):0;
+  const uint32_t width=sid?(uint32_t)IOSurfaceGetWidth(surface):0;
+  const uint32_t height=sid?(uint32_t)IOSurfaceGetHeight(surface):0;
+  const uint32_t bpr=sid?(uint32_t)IOSurfaceGetBytesPerRow(surface):0;
+  const uint32_t format=sid?(uint32_t)IOSurfaceGetPixelFormat(surface):0;
+  ranges.push_back({base,span,sid,seed,width,height,bpr,format});
  }
  std::sort(ranges.begin(),ranges.end());
  const auto last=std::unique(ranges.begin(),ranges.end());
  gSurfaceFlushDuplicates+=(uint64_t)(ranges.end()-last);
+ const bool allowSkip=useSeedCache && surfaceFlushMode()!=0;
  for(auto it=ranges.begin();it!=last;++it) {
+  if(allowSkip && it->sid) {
+   std::lock_guard<std::mutex> lock(gSurfaceFlushCacheLock);
+   auto found=gSurfaceFlushCache.find(it->sid);
+   if(found!=gSurfaceFlushCache.end() &&
+      found->second.base==it->base && found->second.span==it->span && found->second.seed==it->seed &&
+      found->second.width==it->width && found->second.height==it->height &&
+      found->second.bpr==it->bpr && found->second.format==it->format) {
+    gSurfaceFlushSkipped.fetch_add(1,std::memory_order_relaxed);
+    continue;
+   }
+  }
   const uint64_t began=nowUs();
-  sys_dcache_flush(reinterpret_cast<void *>(it->first),it->second);
-  gSurfaceFlushBytes+=it->second;gTimeSurfaceFlush.add(began);
+  sys_dcache_flush(reinterpret_cast<void *>(it->base),it->span);
+  gSurfaceFlushBytes+=it->span;gTimeSurfaceFlush.add(began);
+  if(it->sid) {
+   std::lock_guard<std::mutex> lock(gSurfaceFlushCacheLock);
+   if(gSurfaceFlushCache.size()>=4096)gSurfaceFlushCache.clear();
+   gSurfaceFlushCache[it->sid]={it->base,it->span,it->seed,it->width,it->height,it->bpr,it->format};
+  }
  }
 }
 static NBTexture *textureOnBuffer(NBBuffer *buffer,MTLTextureDescriptor *d,NSUInteger offset,NSUInteger row,bool surface) {
@@ -1004,7 +1061,10 @@ static void waitForResource(id resource) {
 - (void)setImageblockWidth:(NSUInteger)w height:(NSUInteger)h {(void)w;(void)h;}
 @end
 
-@interface NBRenderEncoder : NBEncoder
+@interface NBRenderEncoder : NBEncoder {
+ uint64_t _cull,_winding,_fill;
+ bool _rasterSet;
+}
 @end
 @implementation NBRenderEncoder
 - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)state {
@@ -1078,12 +1138,12 @@ static void waitForResource(id resource) {
 // The runtime takes cull mode, winding and fill mode together; this encoder keeps Metal's defaults until each is set.
 - (void)raster {
  if(self.refused)return;
- NSNumber *cull=objc_getAssociatedObject(self,"cull"),*winding=objc_getAssociatedObject(self,"winding"),*fill=objc_getAssociatedObject(self,"fill");
- [self check:nmb_render_set_raster(self.handle,cull.unsignedLongLongValue,winding.unsignedLongLongValue,fill.unsignedLongLongValue) what:"raster state"];
+ _rasterSet=true;
+ [self check:nmb_render_set_raster(self.handle,_cull,_winding,_fill) what:"raster state"];
 }
-- (void)setCullMode:(MTLCullMode)m {objc_setAssociatedObject(self,"cull",@(m),OBJC_ASSOCIATION_RETAIN);[self raster];}
-- (void)setFrontFacingWinding:(MTLWinding)w {objc_setAssociatedObject(self,"winding",@(w),OBJC_ASSOCIATION_RETAIN);[self raster];}
-- (void)setTriangleFillMode:(MTLTriangleFillMode)f {objc_setAssociatedObject(self,"fill",@(f),OBJC_ASSOCIATION_RETAIN);[self raster];}
+- (void)setCullMode:(MTLCullMode)m {if(_rasterSet && _cull==(uint64_t)m)return;_cull=(uint64_t)m;[self raster];}
+- (void)setFrontFacingWinding:(MTLWinding)w {if(_rasterSet && _winding==(uint64_t)w)return;_winding=(uint64_t)w;[self raster];}
+- (void)setTriangleFillMode:(MTLTriangleFillMode)f {if(_rasterSet && _fill==(uint64_t)f)return;_fill=(uint64_t)f;[self raster];}
 - (void)setDepthBias:(float)bias slopeScale:(float)slope clamp:(float)clamp {
  if(self.refused)return;
  [self check:nmb_render_set_depth_bias(self.handle,bias,slope,clamp) what:"setDepthBias"];
@@ -1451,8 +1511,9 @@ static void scheduled(void *context);
  run();
 }
 // After completion (or a refusal): invalidate the CPU's view of GPU-written imported surfaces, then completed handlers, once.
+// In backboardd with mode 1 (default), swapchain surfaces are consumed on GPU (Adreno 2D blitter) so skip post-completion flush.
 - (void)finish {
- if(!self.failedLocally)flushSurfaces(_writtenSurfaces);
+ if(!self.failedLocally && !(isBackboarddProcess() && surfaceFlushMode()==1))flushSurfaces(_writtenSurfaces,false);
  // Actual GPU completion (or a local refusal that never submitted) is the
  // release point. A retained completed command must not pin every old frame.
  [_surfaces removeAllObjects];[_writtenSurfaces removeAllObjects];[_resourceOwners removeAllObjects];
@@ -1485,7 +1546,7 @@ static void scheduled(void *context);
  dispatch_group_enter(_schedulingHandlers);
  @synchronized(gInFlight){[gInFlight addObject:self];}
  if(!self.encodeFailure) {
-  flushSurfaces(_surfaces);
+  flushSurfaces(_surfaces,true);
   // Completion owns this reference; the runtime orders the non-owning scheduled callback before it.
   void *context=(__bridge_retained void *)self;
   if(nmb_command_buffer_on_completed(_handle,completed,context) &&
@@ -2696,7 +2757,8 @@ extern "C" size_t native_bridge_metal_telemetry(char *out,size_t size) {
  row("J completed wait n=%llu total=%llums max=%llums",(unsigned long long)gTimeWaitCompleted.count.load(),ms(gTimeWaitCompleted.total.load()),ms(gTimeWaitCompleted.slowest.load()));
  row("J resource wait n=%llu total=%llums max=%llums",(unsigned long long)gTimeResourceWait.count.load(),ms(gTimeResourceWait.total.load()),ms(gTimeResourceWait.slowest.load()));
  row("J resource checks=%llu skipped=%llu",(unsigned long long)gResourceChecks.load(),(unsigned long long)gResourceSkipped.load());
- row("J surface cache n=%llu bytes=%llu dup=%llu us=%llu max=%llu",(unsigned long long)gTimeSurfaceFlush.count.load(),
+ row("J surface cache n=%llu sk=%llu B=%llu dup=%llu us=%llu max=%llu",(unsigned long long)gTimeSurfaceFlush.count.load(),
+  (unsigned long long)gSurfaceFlushSkipped.load(),
   (unsigned long long)gSurfaceFlushBytes.load(),(unsigned long long)gSurfaceFlushDuplicates.load(),
   (unsigned long long)gTimeSurfaceFlush.total.load(),(unsigned long long)gTimeSurfaceFlush.slowest.load());
  {

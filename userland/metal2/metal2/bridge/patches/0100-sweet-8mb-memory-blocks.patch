@@ -8,9 +8,9 @@ index de3df1e..38dfa34 100644
  
 -/// The size of a pooled block, at most the device's `maxMemoryAllocationSize`.
 -pub(super) const BLOCK_BYTES: u64 = 64 << 20;
-+/// The size of a pooled block, at most the device's `maxMemoryAllocationSize`. SweetMetal2: 24 MB, not 64: `dedicated`
-+/// triggers past `block_bytes / 2` (12 MB), so 24 MB pools 11.5 MB full-screen render targets while capping idle blocks.
-+pub(super) const BLOCK_BYTES: u64 = 24 << 20;
++/// The size of a pooled block, at most the device's `maxMemoryAllocationSize`. SweetMetal2: 40 MB, not 64: `dedicated`
++/// triggers past `block_bytes / 2` (20 MB), so 40 MB pools 15.8 MB tablet full-screen render targets while capping idle blocks.
++pub(super) const BLOCK_BYTES: u64 = 40 << 20;
  
  /// What memory a resource needs.
  #[derive(Clone, Copy, Debug, PartialEq, Eq)]
