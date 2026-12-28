@@ -2,6 +2,105 @@
 
 ## 2026-12-25 — iPadOS 16.7.16 on the Tianma Pad 6
 
+### 2026-12-28 16:07 Bangkok — Resume at Air 0187 CI
+
+* Latest device-tested image is **Air 0186**. User reports a normal image,
+  much smoother motion, some intermittent stutter. Tablet returned to Nura.
+  Audio work remains paused. No flash or change to the boot selection.
+  Use the 0186 baseline below for comparison. The generic local air-flip
+  filename still points to the previous 0185 build.
+* 0187 (`32cf521`) plus optional Metal timing probe and report (`4a93812`)
+  are on pipa-air-11. CI got through Linux validation but no hosted Mac
+  acquired the build job. Intel macos-15 run `52253204174` attempts 1 and 2,
+  ARM macos-26 run `52255576455` and ARM macos-15 run `52260372873` all
+  ended before compilation. No 0187 boot image or device result yet.
+* When capacity returns, rerun the failed build job for `52253204174`.
+  On this workstation, after it succeeds, run
+  `bash work-ipsw/air-0186/finish187.sh 52253204174` from the repo.
+  This verifies the source revision and downloads, then packages 0187
+  with the tested Metal2 and the timing probe. It does not reboot anything.
+  The known-good 0186 and all local manifests stay separate. Compare
+  with the same motions and check the arrival vs flip request gaps.
+
+### 2026-12-28 — Air Flip continuation, display only
+
+* Last measured build before handoff used XNU 0185 (`8f7706f`, run
+  `52165125384`) and Metal2 `69cd683` (run `52235626986`). Preserved at
+  `shim/out/baselines/air-flip-0185-metal2-82069573/pipa-ipad67-air-flip.img`,
+  SHA256 `820695737a0bfdbdf8810661fe1f1416bb0ba9c6b6228f471ec8a29862999ac5`.
+  Log `work-ipsw/boot-log-DrEGQCBZ/sweetlog.txt`. Six 10 s windows with
+  at least 400 input swaps had 2783/2789 reported frames (46.38 FPS).
+  All windows combined had 4460 accepted flips, 4459 GPU scaled.
+  Median sampled render wait 7.41 ms and blit wait 1.33 ms. Five of 75
+  combined fence samples exceeded 16.67 ms. Cold shader cache 0/258 hits,
+  texture pool 997 hits, 1463 misses and 128 live textures. These counters
+  measure different parts of the pipeline. Do not infer physical refresh
+  frequency, a tear-free image or a guaranteed frame rate from them.
+* `e176e3c` raises the backboardd pool to 512 textures / 320 MiB, raises
+  SpringBoard to 128 textures / 96 MiB, and excludes textures narrower or
+  shorter than 64 px. Metal2 run `52249381982` passed on macos-26 after
+  `52246180641` timed out acquiring a runner. SHA256SUMS verified.
+  Built the isolated comparison `shim/out/pipa-ipad67-air-185-m512.img`
+  with that Metal2 and the same 0185 kernel, SHA256
+  `5a618e09c89dad920eb554442c4ba272f586a6316f141fb10e84db7da25bf2d5`.
+  Checked Android header, shim and payload, 605-byte command line, Air
+  1540x2464 @2x, highmem, 670 MHz request, driver bytes and ADT. Only
+  HotMetal2 and the per-build random seed changed. No device test yet.
+  Build log `work-ipsw/air-0186/air-185-m512-GACCiqeO/pack.log`.
+* 0186 scheduler patch in `e176e3c` applied with zero fuzz to the prior
+  CI tree and compiled to an ARM64 object locally. Initial XNU run
+  `52246175839` did not get a runner. Retry `52249377846` succeeded on
+  macos-15-intel. Local compile inputs under `work-ipsw/air-0186/`.
+  Host checks in verify186.py exercised 65,536 idle/recommendation mask
+  combinations and count, size, descriptor and 4-thread texture pool
+  behavior under ASan/UBSan. This does not measure hardware performance.
+* At 15:05 Bangkok, booted `shim/out/pipa-ipad67-air-186.img`, SHA256
+  `5b55c41679ddbddf9c6fc6184ed057efa763c0d4936162c052b5f307b34628b7`.
+  XNU 0186 and Metal2 from the same commit. Same ADT as air-185-m512
+  except for the random seed. Packaging log under
+  `work-ipsw/air-0186/air-186-SlsFMgS6/pack.log`. Verified the Nura
+  greeter, SDP and 85% charge before restart over SSH. Fastboot verified
+  pipa, sending and temporary boot both returned OKAY. No flash.
+  User reports a substantial improvement in perceived smoothness.
+  Preserved the verified image in `shim/out/baselines/air-flip-0186-5b55c416/`.
+  The comparison-only 185-m512 has not been booted, so this is a combined
+  change. The original air-flip image and symlinks remain in place.
+* 15:10 Bangkok. Nura SSH, capture `work-ipsw/boot-log-xD7U6mSb/sweetlog.txt`
+  flush 191, filtered before saving. The user reports a normal image with
+  occasional stutters. Three 10 s windows of >=400 input swaps were
+  575/576, 431/432 and 546/550 displayed (51.73 FPS combined). Across
+  27 windows, 3361 flip requests and 3360 GPU-scaled, no 2D timeouts,
+  DeviceLost or SpringBoard/backboardd crashes. Two other processes
+  (driverkitd and pkreporter) logged SIGKILL. Metal at t=140 s completed
+  1691/1691 commits. Texture pool 383 hits, 1027 misses, 200 live at
+  314 MiB, shader cache 110 hits/22 misses. Waits sampled once per 60
+  GPU blits, median 7.34 ms render and 1.39 ms blit. Seven of 58 pairs
+  exceeded 16.67 ms, six already over budget before blitting. Combined
+  sampled p95 was 22.21 ms vs 17.48 ms previously. Different workloads
+  and cache warmth, so no controlled speedup or tail-latency claim.
+  Four of 23 CPU windows had thermal caps, peak CPU 74.1 C and GPU 62.5 C.
+* 0187 (`32cf521`, CI `52253204174`) counts intervals at swap arrival and successful display
+  submission. A full-screen Air swap waits for a free offscreen buffer
+  instead of overwriting an active or pending buffer under contention.
+  Refused flips and latch timeouts no longer count as displayed on that
+  path. The latest pending swap survives for a later attempt. No extra
+  display register accesses. ARM64 compile and host mock passed including
+  busy, timeout, superseding swap, no free target, rejection and normal
+  triple buffering. Recheck with `python3 tools/pipa-flip-test.py`.
+* Build the CA probe with `PIPA_CA_TIMING=1` for numerical totals every
+  10 s for five minutes from injection. Use `tools/pipa-report.py --timing`
+  for differences between consecutive snapshots. Probe and display driver
+  time origins differ. Pipeline creation time can overlap other work.
+  Both probe modes linked for arm64. Host-tested row filtering, counter
+  reset and interval calculations. The 0186 timing-only image remains
+  unbooted. No render work is submitted by the probe.
+* Compare the same scroll, app switches and Control Center animation
+  after warm-up using `python3 tools/pipa-report.py --display LOG ...`.
+  Compare 10 s windows of similar demand, including clock caps, cache
+  warmth and sample counts. Active and idle gaps are recorded separately
+  by duration, not classified as dropped frames. Retain the known image
+  until on-device blur, touch latency, tearing and wake have been checked.
+
 ### 2026-12-28 — Air Flip 0184 + 0185: Adreno 650 2D Hardware Bilinear Blitter, 670 MHz GPU & Smart Animation Boost Verified
 
 * **Patch 0184 (`bc24a2c`, CI `52147971186` `macos-15-intel`, image SHA256
