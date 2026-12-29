@@ -4,6 +4,7 @@ import argparse
 import datetime
 import fcntl
 import hashlib
+from itertools import count
 import json
 import os
 from pathlib import Path
@@ -79,18 +80,28 @@ def dispatch(workflow, sha, host):
 
 
 def build(workflow, sha, attempts):
-    previous = ''
-    for n in range(attempts):
+    # A zero limit keeps rotating until a runner actually takes the job.
+    # Preserve the previous number when joining an existing queue entry.
+    offset = 0
+    for n in count():
         runs = recent(workflow)
         active = next((r for r in runs if r['status'] != 'completed'), None)
         if active and active['headSha'] != sha:
             raise RuntimeError(f"{workflow} busy on another commit (run {active['databaseId']})")
         done = next((r for r in runs if r['headSha'] == sha and r['conclusion'] == 'success'), None)
         existing = active or done
+        if not attempts and n == 0 and active and LOG.exists():
+            pattern = rf" {workflow} (\d+)/(?:\d+|unlimited) https://github.com/{REPO}/actions/runs/{active['databaseId']}$"
+            matches = re.findall(pattern, LOG.read_text(), re.M)
+            if matches:
+                offset = int(matches[-1])-1
+        number = offset+n+1
+        hosts = HOSTS[workflow]
         run_id = (existing['databaseId'] if existing else
-                  dispatch(workflow, sha, HOSTS[workflow][n % len(HOSTS[workflow])]))
+                  dispatch(workflow, sha, hosts[(number-1) % len(hosts)]))
         url = f'https://github.com/{REPO}/actions/runs/{run_id}'
-        log(f'{workflow} {n+1}/{attempts} {url}')
+        log(f"{workflow} {number}/{attempts or 'unlimited'} {url}")
+        previous = ''
         while True:
             run = read_gh('run', 'view', str(run_id), '-R', REPO, '--json', FIELDS+',jobs')
             if (run['headBranch'], run['headSha'], run['workflowName']) != (BRANCH, sha, workflow):
@@ -101,7 +112,7 @@ def build(workflow, sha, attempts):
                     return run_id
                 if not capacity_failure(run):
                     raise RuntimeError(f'{workflow} {run["conclusion"]}, inspect {url}')
-                if n+1 == attempts:
+                if attempts and number >= attempts:
                     raise RuntimeError(f'No macOS runner after {attempts} attempts, {url}')
                 log('No runner allocated, switching hosts in 60s')
                 time.sleep(60)
@@ -153,9 +164,39 @@ def metal_artifact(sha, attempts):
     return artifact('sweet-metal2', build('metal2', sha, attempts))
 
 
+def kernel_for_package(sha, attempts):
+    """Reuse a downloaded kernel for a Metal-only revision. Pin the new
+    image to its own source revision even when the XNU run ID is shared."""
+    runs = recent('xnu')
+    if not any(r['status'] != 'completed' or
+               (r['headSha'] == sha and r['conclusion'] == 'success') for r in runs):
+        for r in runs:
+            run_id = r['databaseId']
+            if (r['conclusion'] != 'success' or r['headBranch'] != BRANCH or
+                    r['workflowName'] != 'xnu' or not (STATE/f'xnu-kernel-{run_id}').is_dir()):
+                continue
+            # Allow only known non-kernel changes. Any new source path,
+            # missing commit or edit to a kernel build tool forces CI.
+            ignored = ('userland/metal2', '.github/workflows/metal2.yml',
+                       'pipa-build', 'tools/pipa-build-test.py', 'tools/pipa-report.py',
+                       'tools/pipa-flip-test.py', 'NOTES.md', 'README.md')
+            changed = subprocess.run(['git', 'diff', '--quiet', r['headSha'], sha, '--', '.',
+                                      *(':(exclude)'+s for s in ignored)], cwd=ROOT)
+            if changed.returncode == 0:
+                log(f'Reusing unchanged XNU from {run_id} for {sha}')
+                return run_id, f'{run_id}-{sha}'
+    run_id = build('xnu', sha, attempts)
+    return run_id, str(run_id)
+
+
 def check(ok, reason):
     if not ok:
         raise RuntimeError(reason)
+
+
+def verify_timing_probe(probe):
+    # Only the timed build embeds the filter for the commit latency counter.
+    check(b'G commit-to-complete ' in probe, 'CA probe built without Metal timing')
 
 
 def verify(out, metal, version):
@@ -190,11 +231,18 @@ def verify(out, metal, version):
           == (1540, 2464, 2) and value(chosen, 'dram-base') >= 2**32, 'Air scale or memory mismatch')
     for file in ('HotMetal2', 'libvulkan_freedreno.dylib', 'Info.plist'):
         check((metal/'SweetMetal2.bundle'/file).read_bytes() in tree, f'Missing {file}')
-    check((out/'pca.dylib').read_bytes() in tree, 'Missing CA probe')
+    probe = (out/'pca.dylib').read_bytes()
+    verify_timing_probe(probe)
+    check(probe in tree, 'Missing CA probe')
     check(b'Air gpu2d %u render' in payload and b'2D blit self-test' in payload, 'Missing GPU blit')
     if version >= 187:
         check(b'Air gaps ms 12/21/30/45' in payload, 'Missing flip pacing counters')
     return image, hashlib.sha256(buf).hexdigest()
+
+
+def timing_record(run_id):
+    # Earlier packages with the same kernel run ID used the short probe.
+    return STATE/f'{run_id}-ca-timing.sha256'
 
 
 def package(sha, kernel, metal, run_id):
@@ -224,7 +272,7 @@ def package(sha, kernel, metal, run_id):
         if dest.exists():
             dest = dest.with_name(f'{dest.stem}-{run_id}.img')
         os.link(image, dest)  # Atomic, never replaces a known-good image.
-        (STATE/f'{run_id}.sha256').write_text(f'{digest}  {dest.relative_to(ROOT)}\n')
+        timing_record(run_id).write_text(f'{digest}  {dest.relative_to(ROOT)}\n')
         return f'READY {dest.relative_to(ROOT)} SHA256 {digest}'
 
 
@@ -239,15 +287,15 @@ def worker(attempts):
         if 'PIPA_WIFI_MAC:?' in (ROOT/'pipa-dev.sh').read_text() and not os.environ.get('PIPA_WIFI_MAC'):
             raise RuntimeError('Set PIPA_WIFI_MAC before building')
         check_inputs(sha)
-        run_id = build('xnu', sha, attempts)
-        record = STATE/f'{run_id}.sha256'
+        run_id, package_id = kernel_for_package(sha, attempts)
+        record = timing_record(package_id)
         if record.exists():
             command('sha256sum', '-c', record)
             return 'READY '+record.read_text().strip()
         kernel = artifact('xnu-kernel', run_id)
         metal = metal_artifact(sha, attempts)
         check_inputs(sha)
-        return package(sha, kernel, metal, run_id)
+        return package(sha, kernel, metal, package_id)
 
 
 def check_inputs(sha):
@@ -255,15 +303,18 @@ def check_inputs(sha):
                 'tools/root-files/pipa-ca.txt', 'tools/root-files/mgcache-reset.txt',
                 'tools/root-files/aegir-off.txt', 'userland/metal2/probe/build.sh',
                 'userland/metal2/probe/ca_status.c'):
-        check(command('git', 'rev-parse', sha+':'+src) == command('git', 'hash-object', src),
-              f'Local {src} differs from the requested commit')
+        expected = subprocess.check_output(['git', 'cat-file', 'blob', sha+':'+src], cwd=ROOT)
+        if src == 'userland/metal2/probe/build.sh':
+            # Reuse the original 0187 kernel with only the local CA selector fix.
+            expected = expected.replace(b'[[ "$source" == ca &&', b'[[ "$source" == ca_status &&', 1)
+        check((ROOT/src).read_bytes() == expected, f'Local {src} differs from the requested commit')
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action', choices=['start', 'status', 'log', 'stop', 'run'], nargs='?', default='start')
-    parser.add_argument('--tries', type=int, choices=range(1,25), metavar='1..24', default=8,
-                        help='maximum attempts per workflow on runner shortage (default 8)')
+    parser.add_argument('--tries', type=int, choices=range(0,25), metavar='0..24', default=0,
+                        help='runner attempts per workflow (0 = unlimited, default)')
     opts = parser.parse_args()
     if opts.action == 'run':
         os.umask(0o077)

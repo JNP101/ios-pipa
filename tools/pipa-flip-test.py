@@ -165,3 +165,45 @@ assert out.getvalue().count("avg_callback_ms=17.00") == 2
 assert out.getvalue().count("new_pipelines=0 creation_ms=10") == 2
 assert len(out.getvalue().splitlines()) == 2
 print("Metal interval, idle, reset and truncation checks passed")
+
+# A missing line must not borrow the next window's data. Marker time is
+# relative to the CA probe and can be absent or cross an interval boundary.
+first = data.split('SWEET FB: Air gaps')[0]
+stream = first.replace('400 frames', '100 frames') + snapshot(70, 20) + first
+stream += snapshot(80, 25) + snapshot(90, 30) + data + first
+out = StringIO()
+with redirect_stdout(out):
+    reports['pacing_timing'](stream)
+rows = [s for s in out.getvalue().splitlines() if s.startswith('FB window=')]
+assert len(rows) == 3
+assert 'Motion windows containing Metal markers=2/3' in out.getvalue()
+assert 'window=2 input_fps=40.0 request_fps=? probe_markers_s=70' in rows[0]
+assert 'request_fps=39.9 gaps_30..<45ms_in/out=4/2 gaps_>=45ms_in/out=5/1' in rows[1]
+assert rows[1].endswith('probe_markers_s=80,90')
+assert rows[2].endswith('request_fps=? probe_markers_s=-')
+print("Framebuffer rates, missing counters and probe coverage checks passed")
+out = StringIO()
+with redirect_stdout(out):
+    reports['pacing_timing']("PIPA CA: Air GMEM min=4 applied=1 preset=0\n"
+                             "PIPA CA: Air GMEM check t=3 match=1\n"
+                             "PIPA CA: Air GMEM check t=55 match=0\n")
+    reports['metal_timing'](snapshot(10, 5).replace(' D50\n', ' D50 F3 M3705k\n') +
+                            snapshot(20, 10).replace(' D100\n', ' D100 F7 M3705k\n') +
+                            snapshot(30, 15))
+lines = out.getvalue().splitlines()
+assert lines[:3] == ['GMEM requested_min_draws=4 applied=1 preset=0',
+                     'GMEM environment t=3s match=1', 'GMEM environment t=55s match=0']
+assert 'draws_per_pass=5.00 large_passes=4' in lines[3]
+assert lines[4].endswith('draws_per_pass=5.00')
+print("GMEM setting and optional render workload checks passed")
+
+quiet = first.replace('400 frames', '1 frames')
+busy = "SWEET TOP: 10 s: 230 threads; SpringBoard/#999 89% other/thread 1%\n"
+out = StringIO()
+with redirect_stdout(out):
+    reports['pacing_timing'](snapshot(300, 6) + quiet + busy + quiet + busy.replace('89%', '79%') +
+                             quiet + busy + busy + data + busy)
+assert 'No probe markers during motion' in out.getvalue()
+assert 'adjacent_top_reports=1 leading_thread_pct_of_one_core=89..89' in out.getvalue()
+assert '#999' not in out.getvalue()
+print('Late motion and quiet-window SpringBoard load checks passed')

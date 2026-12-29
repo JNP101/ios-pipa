@@ -147,6 +147,66 @@ def air_report(log):
             print(message.format(*hits[-1]))
 
 
+def pacing_timing(log):
+    """Pair each 10 s framebuffer report with its own gap counters.
+
+    The probe and framebuffer use separate clocks. List markers emitted
+    between reports so the reader can see coverage without aligning epochs.
+    """
+    # An observed environment setting does not count actual tiling choices.
+    for value, applied, preset in re.findall(
+            r"PIPA CA: Air GMEM min=(\d+) applied=([01]) preset=([01])", log):
+        print(f"GMEM requested_min_draws={value} applied={applied} preset={preset}")
+    for stamp, match in re.findall(r"PIPA CA: Air GMEM check t=(\d+) match=([01])", log):
+        print(f"GMEM environment t={stamp}s match={match}")
+    rows = list(re.finditer(r"SWEET FB: [\d.]+ s: iOS gave ", log))
+    motion = covered = 0
+    high_cpu = []
+    last_probe = log.rfind("PIPA CA: === TELEMETRY t=")
+    for i, row in enumerate(rows):
+        if not row[0].startswith("SWEET FB: 10.0 s:"):
+            continue
+        end = rows[i+1].start() if i+1 < len(rows) else len(log)
+        block = log[row.end():end]
+        counts = re.match(r"(\d+) frames [^\n]*?, (\d+) reached the panel ", block)
+        if not counts:
+            continue
+        given = int(counts[1])
+        if given <= 1:
+            # CPU and FB windows have different start times. Use just the
+            # adjacent TOP report, and avoid logging any thread identifiers.
+            if block.count("SWEET TOP:") == 1:
+                top = re.search(r"SWEET TOP: 10 s: \d+ threads; SpringBoard/\S+ (\d+)%", block)
+                if top and int(top[1]) >= 80:
+                    high_cpu.append(int(top[1]))
+        if given <= 100:
+            continue
+        before = rows[i-1].end() if i else 0
+        markers = re.findall(r"PIPA CA: === TELEMETRY t=(\d+) ===", log[before:row.start()])
+        if given >= 400:
+            motion += 1
+            covered += bool(markers)
+        # Accepted display requests are counted before physical scanout.
+        flips = re.search(r"SWEET FB: (\d+) page flips, ", block)
+        rate = f"{int(flips[1])/10:.1f}" if flips else "?"
+        gaps = re.search(r"SWEET FB: Air gaps ms 12/21/30/45 in ((?:\d+/){4}\d+) "
+                         r"out ((?:\d+/){4}\d+) noTarget ", block)
+        detail = ""
+        if gaps:
+            incoming, outgoing = (s.split('/') for s in gaps.groups())
+            detail = (f" gaps_30..<45ms_in/out={incoming[3]}/{outgoing[3]}"
+                      f" gaps_>=45ms_in/out={incoming[4]}/{outgoing[4]}")
+        print(f"FB window={i+1} input_fps={int(counts[1])/10:.1f} request_fps={rate}"
+              f"{detail} probe_markers_s={','.join(markers) or '-'}")
+    if motion:
+        print(f"Motion windows containing Metal markers={covered}/{motion}")
+        if not covered and last_probe >= 0:
+            print("No probe markers during motion. Metal totals may cover different activity.")
+    if high_cpu:
+        print(f"SpringBoard busy with <=1 swap/10s: adjacent_top_reports={len(high_cpu)} "
+              f"leading_thread_pct_of_one_core={min(high_cpu)}..{max(high_cpu)}")
+
+
 def metal_windows(log):
     """Yield complete Metal counter snapshots, timed from probe startup."""
     keys = (
@@ -161,7 +221,9 @@ def metal_windows(log):
     for stamp, block in zip(chunks[1::2], chunks[2::2]):
         matches = [re.search("PIPA MTL: " + key, block) for key in keys]
         if all(matches):
-            yield int(stamp), tuple(int(n) for m in matches for n in m.groups())
+            values = tuple(int(n) for m in matches for n in m.groups())
+            large = re.match(r" F(\d+)\b", block[matches[0].end():])
+            yield int(stamp), values + ((int(large[1]),) if large else ())
 
 
 def metal_timing(log):
@@ -171,11 +233,14 @@ def metal_timing(log):
             start, old = previous
             delta = [a-b for a, b in zip(counters, old)]
             if t > start and min(delta) >= 0 and delta[5]:
-                commits, failed, _, passes, draws, callbacks, ms, states, creation, wait, hits, misses, _, cold = delta
+                commits, failed, _, passes, draws, callbacks, ms, states, creation, wait, hits, misses, _, cold, *large = delta
+                load = f" draws_per_pass={draws/passes:.2f}" if passes else ""
+                if large:
+                    load += f" large_passes={large[0]}"
                 print(f"Metal t={start}..{t}s commits={commits} failed={failed} passes={passes} "
                       f"draws={draws} callbacks={callbacks} avg_callback_ms={ms/callbacks:.2f} "
                       f"new_pipelines={states} creation_ms={creation} scheduled_wait_ms={wait} "
-                      f"texture_hits={hits} misses={misses} shader_misses={cold}")
+                      f"texture_hits={hits} misses={misses} shader_misses={cold}{load}")
         previous = (t, counters)
 
 
@@ -218,6 +283,7 @@ def report(path, display_only=False, timing=False):
             fliptimes[-1][3], fliptimes[-1][4]))
     air_report(log)
     if timing:
+        pacing_timing(log)
         metal_timing(log)
     if display_only:
         return

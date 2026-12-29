@@ -21,7 +21,7 @@ case "${1:-mtlprobe}" in
   *) exit 2 ;;
 esac
 defines=()
-if [[ "$source" == ca && "${PIPA_CA_TIMING:-0}" == 1 ]]; then
+if [[ "$source" == ca_status && "${PIPA_CA_TIMING:-0}" == 1 ]]; then
   defines+=(-DPIPA_CA_TIMING=1)
 fi
 clang -target arm64-apple-ios16.0 -O2 -Wall -Wextra -Werror -fstack-protector-strong "${defines[@]}" -c userland/metal2/probe/"$source".c -o "$tmp/probe.o"

@@ -2,8 +2,179 @@
 
 ## 2026-12-25 — iPadOS 16.7.16 on the Tianma Pad 6
 
+### 2026-12-28 — Air 0187 SpringBoard CPU profile
+
+* 20:40:55 Bangkok. Booted `shim/out/pipa-ipad67-air-187-idle.img`
+  with temporary fastboot boot on the known pipa. Send and boot OKAY,
+  Nura greeter active with SDP and 73% before reboot. SHA256
+  `9c615add27d4ab11bd7c240c2aaaf77dd6bf77d59fa16348359084435c80b982`.
+  Local builder `work-ipsw/air-0187/idle/make.py`. Used the tested GMEM 4
+  image with verified XNU b7924d3 run 52281126555, Metal2 run 52249381982.
+  Enabled the existing `sweetsample=SpringBoard` and omitted `keepsyms=1`
+  for a 604-byte boot command line. Verified identical bytes outside the
+  boot arguments and derived boot ID. No change to the display or GMEM.
+* Sampler 0054/0055 starts at 90 s and repeats every 120 s. Allow the
+  initial screen to sit untouched for about eight minutes, then scroll
+  briefly and return to Nura. `pipa-idle-capture.service` reads the
+  filtered capture once on SSH return and records its location in
+  `work-ipsw/air-0187/idle-result.txt`. Sample ordinal t0 is a position in
+  the thread list. It is not an XNU thread ID. Identify the main loop by
+  stack frames. TOP and framebuffer clocks are offset.
+* Local helpers under `work-ipsw/air-0187/idle/` include `stacks.py LOG`
+  and `idle_report.py LOG`. Read-only guestfish export from ipad67-root.img
+  supplied the matching iOS 16.7 dyld cache. Full symbol indexing ran out
+  of memory. The lazy reader checks the symbol UUID, indexes sampled
+  images and passed synthetic tests and five independent comparisons
+  against ipsw 3.1.764. Keep logs, caches, app binaries and host details
+  out of Git.
+* 0183 and the GMEM 4 test both saw the leading SpringBoard thread rise
+  from about 25% around 120 s to over 80% around 300 s. Default 0187
+  also has a run without this rise. The early simulated Home key test
+  finished within the first 34 s in all three. No idle fix assumed.
+
+### 2026-12-28 — Air 0187 temporary boot and device test
+
+* XNU b7924d3 built on the seventh automatic request, run 52281126555.
+  Packaged at 18:21 Bangkok with Metal2 run 52249381982. The build
+  requested CA timing but inadvertently used the short probe (see below).
+  Image `shim/out/pipa-ipad67-air-187.img`, SHA256
+  `b9eeb82e2fb37568392f008b63dcf14e0739331447d1a154a076100788159df0`.
+  Logs `work-ipsw/builds/build.log` and
+  `shim/out/baselines/air-flip-0187-b9eeb82e/pack.log`.
+  Rechecked the checksum, 0187 gap markers, boot header and preserved
+  0186 fallback at 19:50. The worker finished successfully.
+* At 19:51 Bangkok, verified image and fallback hashes again. Nura
+  greeter active, SDP attached, battery 79%. Restarted via Wi-Fi SSH,
+  checked fastboot product pipa, sent the 0187 image via USB and got
+  OKAY for both send and boot. Temporary boot only. User reports normal
+  image and blur, few noticeable hitches, possibly smoother, still low
+  frame rate. Preserve this as the current device-tested baseline at
+  `shim/out/baselines/air-flip-0187-b9eeb82e/`, alongside 0186.
+* Nura returned at 19:57. At 19:59 read the filtered log over SSH to
+  `work-ipsw/boot-log-5CFm6MDV/sweetlog.txt`, flush 221. No SpringBoard
+  or backboardd crashes, DeviceLost, GPU blit timeouts or Air retries.
+  There were 3259 flip requests (3258 GPU scaled) over 32 full windows.
+  In the five 10 s windows with >=400 input swaps, the compositor sent
+  2423 frames (48.46/s), the driver accepted 2383 (47.66/s, 98.35%).
+  Individual counts out/in were 422/423, 547/546, 549/551, 470/484
+  and 395/419. Counts can cross a boundary. Peak 10 s average 54.9/s.
+  This is submission timing before scanout. Gaps >=30 ms already occur
+  at input (221) and also at output (238). Pauses are included. With
+  >100 inputs per 10 s, 39.75/s vs 39.82/s for 0186. At >=400 per 10 s
+  0186 had 51.73/s over just three windows. Different interactions and
+  idle time preclude a controlled speed comparison.
+* Median sampled render/blit waits 7.05/1.40 ms. Seven of 58 pairs took
+  >16.67 ms, six already over budget before blitting. Combined p95
+  27.99 ms. CPU caps in 2/28 windows. Look at render and compositor
+  pacing first. Leave Air size, blur, presentation and audio unchanged.
+  The last Metal sample (78/78 completed) was at probe t=140 s, before
+  the active test. Do not use that total to compare rendering load.
+* 20:02 Bangkok. Local timing fix in `userland/metal2/probe/build.sh`.
+  The CA source is named ca_status, so testing for ca skipped the define.
+  Reproduced the original embedded dylib byte for byte with timing off.
+  Local `pipa-build` checks the timed counter filter, isolates old cache
+  records and accepts the exact selector correction for older sources.
+  Repackaged the same verified 0187 kernel and Metal2 artifacts locally
+  as `shim/out/pipa-ipad67-air-187-52281126555.img`, SHA256
+  `810bda51f06a50b028d6ed01cc9313be8c9345990687f444ba0255dba7fd223a`.
+  Log `work-ipsw/builds/pack.log`. Verified both boot IDs and identical
+  image content outside the CA dylib, seed and derived ID. Offline
+  `tools/pipa-build-test.py` and `tools/pipa-flip-test.py` passed.
+* 20:08 Bangkok. Nura greeter active, SDP connected, battery 77%.
+  Restarted to bootloader via SSH. The first USB wait timed out.
+  The known device appeared at 20:08:07. Verified product pipa and both
+  image checksums. The suffixed timing image above was sent and booted
+  temporarily, both OKAY. No flash.
+* Local `tools/pipa-report.py --timing` now lists input and accepted
+  requests per second for each 10 s window above 100 swaps, short and
+  long gaps and which Metal probe timestamps occur in that log interval.
+  Clock origins differ. A missing row displays as unknown. Offline
+  tests cover missing counters, idle windows and multiple probe markers.
+  Local `pipa-build` can reuse a downloaded kernel for Metal-only changes
+  after comparing the source trees, with separate image records keyed
+  by revision. Kernel or workflow edits still select XNU CI. Tested with
+  scratch Git trees and mock workflow responses.
+* 20:13 Bangkok. Nura returned. Filtered log from the timed 0187 image
+  `work-ipsw/boot-log-UoT0O6Hh/sweetlog.txt`, flush 215. All 22 probe
+  samples from 10 to 220 s are present. 7980/7980 commits completed,
+  605761 draws, 68255 render passes including 20965 passes with at least
+  2 million pixels in the first color attachment. Two reported problems
+  were already present by t=10 and did not increase. 45 shader misses,
+  184 pipelines (1315 ms total, peak 172 ms). 581 ms of pipeline creation
+  and 22 shader misses at t=100..110. Pool 2276 hits, 1418 misses, 319 MiB.
+  Of 26 framebuffer reports, 11 had >=400 inputs per 10 s. 5282 inputs
+  (48.02/s), 5253 accepted requests (47.75/s, 99.45%), peak 58.8/s.
+  30..<45 ms gaps in/out 448/439, >=45 ms 166/176. Median sampled render
+  wait 7.24 ms and blit 1.41 ms. 12/120 combined waits over 16.67 ms,
+  four already over before blitting. p95 combined 18.08 ms. Thermal caps
+  7/21 CPU reports. No blit timeouts, Air retries, DeviceLost or crashes
+  of backboardd or SpringBoard. Preserve both previous 0187 images.
+* 20:15. Staged a local, process-only GMEM experiment for backboardd.
+  `python3 work-ipsw/air-0187/compare-gmem.py 4` verifies the cached XNU
+  and Metal2 artifacts and builds a variant of the timed probe in isolation.
+  It sets TU_FETCH_GMEM_MIN_DRAWS to 4 before device creation when unset.
+  HotMetal2 defaults to 8. Turnip patch 0100 consults it only for passes
+  with sysmem_single_prim_mode. This does not count actual GMEM decisions.
+  No persistent environment file. Compared shim, boot arguments, kernel
+  and ADT against the timed build. Only seed and CA probe differ in ADT.
+  Image `shim/out/pipa-ipad67-air-187-gmem4.img`, SHA256
+  `9f03beb24597d1087851273f90c42a0bbac25ed0b5e7af6071dc334422697a28`,
+  log `work-ipsw/air-0187/gmem4-qos7s8ee/pack.log`. Nura greeter, SDP,
+  battery 77%. Temporary fastboot boot at 20:15:38 after matching device
+  and product pipa, sent and booted OKAY.
+* 20:21:48. Started transient user unit `pipa-air-0187-capture.service`
+  for one filtered read on Nura return, 2 h runtime limit. Local helper
+  `work-ipsw/air-0187/watch-gmem4.sh` checks the pinned SSH host, name and
+  partition label, reads the tail via SSH, excludes touch data, rejects
+  a repeat of the previous log and leaves the tablet running. Check
+  `work-ipsw/air-0187/gmem4-result.txt` for the log path and GMEM marker.
+  The capture directory also contains display.txt and comparison.txt.
+  Confirm both the 3 s and 55 s environment checks, and ask about visual
+  regressions before selecting any new default. No default was changed.
+  Temporary file paths, host configuration, logs and images stay local.
+* 20:33 Bangkok. User thought motion might be smoother. Nura returned
+  at 20:32:47, 74% battery and 35 C battery temperature on SSH. The unit
+  captured `work-ipsw/boot-log-nfS0rlNn/sweetlog.txt`, flush 624, at
+  20:33:29 and exited successfully. GMEM requested 4, applied=1, preset=0,
+  environment check matched at 3 and 55 s. No count of actual tile choices.
+  All 30 Metal samples through 300 s are present, 446/446 completed.
+  The three motion windows occurred late, after the Metal probe stopped.
+  Compare display and GPU fence counters only for this workload.
+* In windows 98..100 (>=400 swaps per 10 s), accepted/input counts were
+  532/533, 519/520, 521/521. Mean requests 52.40/s (1572/1574, 99.87%),
+  peak 53.2/s. Previous timed 0187 default was 47.75/s over 11 windows,
+  peak 58.8/s. With the threshold raised to 500, the earlier run was
+  54.55/s vs 52.40/s here. Workloads, duration and cache warmth differ.
+  Keep GMEM 4 experimental. No controlled speedup or panel FPS claim.
+  30..<45 ms gaps in/out 97/100, >=45 ms 24/26. For all sampled pairs,
+  render and blit medians 7.22/1.40 ms, combined p95 13.63 ms vs 18.08,
+  0/43 vs 12/120 over 16.67 ms. Individual presents still took up to
+  22.8 ms during motion. No Air retries, blit timeouts, DeviceLost,
+  SpringBoard or backboardd crash. driverkitd and pkreporter SIGKILL,
+  ScreenTimeAgent SIGABRT during startup, then a second execution.
+* Follow up on idle power and temperature. One SpringBoard thread used
+  82..89% of one core in 66 adjacent 10 s TOP reports where the nearby
+  display report had <=1 swap. CPU and display clocks are offset. A
+  similar pattern occurred in 7 reports on 0183 (PlKkhEPu), before the
+  GMEM trial. Peak CPU 80.3 C, GPU 65.6 C, caps in 26/95 CPU windows.
+  The trace does not locate the thread's code or establish the cause.
+  Local `tools/pipa-report.py --timing` flags quiet display intervals
+  with busy SpringBoard and missing Metal coverage during motion.
+  `python3 tools/pipa-flip-test.py` passed. A subsequent diagnostic
+  should cover late motion and sample the busy thread before changing
+  graphics defaults. Left tablet in Nura.
+
 ### 2026-12-28 — Unattended Air Flip builds on Linux
 
+* 17:57 Bangkok. Local pipa-build.service switched to `--tries 0` and
+  adopted queued run `52278496832` (6/unlimited) without dispatching
+  another job. Tested through 30 simulated runner allocation failures
+  and a successful 31st job. Leave the remote branch pinned to b7924d3
+  while this job is active. The unlimited default is local.
+* Controller commit `b7924d3`, first automatic XNU dispatch `52265072737`
+  at 16:21 Bangkok. The unit is pipa-build.service. Check
+  `./pipa-build status` before requesting more builds. The worker log
+  is work-ipsw/builds/build.log. A duplicate start was suppressed.
 * Run `./pipa-build` once from the repo. The local systemd user service
   watches GitHub independently of the terminal. A running user session,
   network, authenticated gh CLI, the branch commit in local Git and local
@@ -17,8 +188,8 @@
   are best effort. No SSH, fastboot or tablet changes.
 * The target is the pushed JNP101/ios-pipa pipa-air-11 head. No local
   edits are pushed. Only explicitly confirmed runner acquisition failures
-  trigger host rotation, with eight attempts per workflow by default
-  (`./pipa-build start --tries 4` to change it). A compile error,
+  trigger host rotation. The local controller now uses unlimited attempts
+  by default (`--tries 0`). Pass `--tries 4` for a finite limit. A compile error,
   cancellation, conflicting run or revision change stops retries.
   Existing successful runs of the same commit can be reused. A matching
   Metal2 version is also reused if only the local probe changed.
