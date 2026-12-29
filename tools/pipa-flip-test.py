@@ -141,8 +141,12 @@ with redirect_stdout(out):
     report(data*2 + 'SWEET FB: Air gpu2d 121 render 16000 blit 1200 us races 0 v2waits 0\n')
     report('')
 for expected in ['fps=39.90', 'rejected=6', 'requests=798 GPU_scaled=796', 'over_16.67ms=1',
-                 'p95_combined_ms=17.20', 'Texture pool hit=5 miss=5', '30..<45=8']:
+                 'p95_combined_ms=17.20', 'Texture pool hit=5 miss=5 hit_rate=50.0% live=2 size_MiB=22', '30..<45=8']:
     assert expected in out.getvalue(), expected
+out_ev = StringIO()
+with redirect_stdout(out_ev):
+    report(data.replace('miss=5 live=2/22MB', 'miss=5 ev=12 live=2/22MB'))
+assert 'Texture pool hit=5 miss=5 evictions=12 hit_rate=50.0% live=2 size_MiB=22' in out_ev.getvalue()
 print("Air report checks passed")
 
 

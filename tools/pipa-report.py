@@ -129,11 +129,13 @@ def air_report(log):
               f"prime={median(prime):g} capped_windows={sum(capped)}/{len(loads)} "
               f"max_CPU_C={max(cpu):g} max_GPU_C={max(gpu):g}")
     # These are cumulative. The last telemetry dump includes earlier samples.
-    pools = re.findall(r"PIPA MTL: J texpool hit=(\d+) miss=(\d+) live=(\d+)/(\d+)MB", log)
+    pools = re.findall(r"PIPA MTL: J texpool hit=(\d+) miss=(\d+)(?: ev=(\d+))? live=(\d+)/(\d+)MB", log)
     if pools:
-        hits, misses, live, mb = map(int, pools[-1])
+        hits_s, misses_s, ev_s, live_s, mb_s = pools[-1]
+        hits, misses, live, mb = int(hits_s), int(misses_s), int(live_s), int(mb_s)
         ratio = f"{100*hits/(hits+misses):.1f}%" if hits+misses else "unknown"
-        print(f"Texture pool hit={hits} miss={misses} hit_rate={ratio} live={live} size_MiB={mb}")
+        ev_str = f" evictions={ev_s}" if ev_s else ""
+        print(f"Texture pool hit={hits} miss={misses}{ev_str} hit_rate={ratio} live={live} size_MiB={mb}")
     for pattern, message in (
         (r"J surface cache n=(\d+) sk=(\d+) B=\d+ dup=\d+ us=(\d+) max=(\d+)",
          "Surface flushes={} skipped={} total_us={} max_us={}"),

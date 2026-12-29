@@ -17,7 +17,9 @@
 #include <pthread.h>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
+#include <dispatch/dispatch.h>
 #include <sys/mman.h>
 #include <CommonCrypto/CommonDigest.h>
 #include <dlfcn.h>
@@ -266,31 +268,74 @@ struct PooledTexture {
  NmbTextureDescriptor req;
  uint64_t bytes;
 };
+struct TexturePoolTier {
+ std::vector<PooledTexture> entries;
+ uint64_t bytes=0;
+};
+static constexpr uint64_t kLargeTexBytes=4ull<<20;
 static std::mutex gTexturePoolLock;
-static std::vector<PooledTexture> gTexturePool;
-static uint64_t gTexturePoolBytes;
-static std::atomic<uint64_t> gTexturePoolHits,gTexturePoolMisses;
-static void texturePoolLimits(uint64_t *capBytes,size_t *capCount) {
- const char *prog=getprogname();
- if(prog && !strcmp(prog,"backboardd")){*capBytes=320ull<<20;*capCount=512;}
- else if(prog && !strcmp(prog,"SpringBoard")){*capBytes=96ull<<20;*capCount=128;}
- else{*capBytes=0;*capCount=0;}
+static TexturePoolTier gTexturePoolTiers[2];
+static std::atomic<uint64_t> gTexturePoolHits,gTexturePoolMisses,gTexturePoolEvictions;
+static int texturePoolProcessKind() {
+ static const int kind=[]{
+  const char *prog=getprogname();
+  if(prog && !strcmp(prog,"backboardd"))return 1;
+  if(prog && !strcmp(prog,"SpringBoard"))return 2;
+  return 0;
+ }();
+ return kind;
+}
+static dispatch_queue_t texturePoolReleaseQueue() {
+ static dispatch_queue_t q;
+ static dispatch_once_t once;
+ dispatch_once(&once,^{
+  dispatch_queue_attr_t attr=dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,QOS_CLASS_UTILITY,0);
+  q=dispatch_queue_create("com.sweet.texpool.release",attr);
+ });
+ return q;
+}
+static uint64_t textureDescriptorBytes(const NmbTextureDescriptor &desc) {
+ const uint64_t w=MAX((uint64_t)1,desc.width),h=MAX((uint64_t)1,desc.height),
+                d=MAX((uint64_t)1,desc.depth),a=MAX((uint64_t)1,desc.array_length),
+                s=MAX((uint64_t)1,desc.samples);
+ uint32_t bw=0,bh=0,bb=0;
+ const uint64_t base=sweetBlock((MTLPixelFormat)desc.format,&bw,&bh,&bb)
+     ? ((w+bw-1)/bw)*((h+bh-1)/bh)*bb
+     : w*h*sweetTexelBytes((MTLPixelFormat)desc.format);
+ const uint64_t page=(uint64_t)getpagesize();
+ return (base*d*a*s+page-1)&~(page-1);
+}
+static size_t texturePoolTier(uint64_t bytes) {
+ return bytes>kLargeTexBytes?1u:0u;
+}
+static void texturePoolLimits(size_t tier,uint64_t *capBytes,size_t *capCount) {
+ const int kind=texturePoolProcessKind();
+ if(kind==1) {
+  if(tier==0u){*capBytes=160ull<<20;*capCount=384;}
+  else{*capBytes=256ull<<20;*capCount=64;}
+ } else if(kind==2) {
+  if(tier==0u){*capBytes=64ull<<20;*capCount=96;}
+  else{*capBytes=48ull<<20;*capCount=16;}
+ } else {
+  *capBytes=0;*capCount=0;
+ }
 }
 static bool canPoolTextureDesc(const NmbTextureDescriptor &req) {
- const char *prog=getprogname();
- if(!prog || (strcmp(prog,"backboardd")!=0 && strcmp(prog,"SpringBoard")!=0))return false;
+ if(!texturePoolProcessKind())return false;
  if(req.type!=MTLTextureType2D || req.depth!=1 || req.levels!=1 || req.samples!=1 || req.array_length!=1)return false;
  if(req.width<64 || req.height<64)return false;
  return (req.usage&MTLTextureUsageRenderTarget)!=0 && (req.usage&MTLTextureUsageShaderWrite)==0;
 }
 static NmbTexture *takePooledTexture(const NmbTextureDescriptor &req) {
  if(!canPoolTextureDesc(req))return nullptr;
+ const size_t tier=texturePoolTier(textureDescriptorBytes(req));
  std::lock_guard<std::mutex> lock(gTexturePoolLock);
- for(size_t i=gTexturePool.size();i>0;i--) {
-  if(memcmp(&gTexturePool[i-1].req,&req,sizeof(req))==0) {
-   NmbTexture *h=gTexturePool[i-1].handle;
-   gTexturePoolBytes-=gTexturePool[i-1].bytes;
-   gTexturePool.erase(gTexturePool.begin()+(ptrdiff_t)(i-1));
+ TexturePoolTier &pool=gTexturePoolTiers[tier];
+ for(size_t i=pool.entries.size();i>0;i--) {
+  if(memcmp(&pool.entries[i-1].req,&req,sizeof(req))==0) {
+   NmbTexture *h=pool.entries[i-1].handle;
+   pool.bytes-=pool.entries[i-1].bytes;
+   pool.entries.erase(pool.entries.begin()+(ptrdiff_t)(i-1));
    gTexturePoolHits.fetch_add(1,std::memory_order_relaxed);
    return h;
   }
@@ -302,28 +347,50 @@ static void drainTexturePool() {
  std::vector<PooledTexture> doomed;
  {
   std::lock_guard<std::mutex> lock(gTexturePoolLock);
-  doomed.swap(gTexturePool);
-  gTexturePoolBytes=0;
+  for(TexturePoolTier &pool:gTexturePoolTiers) {
+   if(!pool.entries.empty()) {
+    doomed.insert(doomed.end(),pool.entries.begin(),pool.entries.end());
+    pool.entries.clear();
+    pool.bytes=0;
+   }
+  }
  }
+ if(!doomed.empty())gTexturePoolEvictions.fetch_add((uint64_t)doomed.size(),std::memory_order_relaxed);
  for(const PooledTexture &e:doomed)nmb_texture_release(e.handle);
+ if(texturePoolProcessKind())dispatch_sync(texturePoolReleaseQueue(),^{});
 }
 static void recycleStandaloneTexture(NmbTexture *handle,const NmbTextureDescriptor &req,uint64_t bytes) {
  if(!handle)return;
+ if(!canPoolTextureDesc(req) || !bytes){nmb_texture_release(handle);return;}
+ const size_t tier=texturePoolTier(textureDescriptorBytes(req));
  uint64_t capBytes=0;size_t capCount=0;
- texturePoolLimits(&capBytes,&capCount);
- if(!canPoolTextureDesc(req) || !bytes || bytes>capBytes){nmb_texture_release(handle);return;}
+ texturePoolLimits(tier,&capBytes,&capCount);
+ if(!capCount || bytes>capBytes){nmb_texture_release(handle);return;}
  std::vector<NmbTexture *> evicted;
  {
   std::lock_guard<std::mutex> lock(gTexturePoolLock);
-  while(!gTexturePool.empty() && (gTexturePoolBytes+bytes>capBytes || gTexturePool.size()>=capCount)) {
-   evicted.push_back(gTexturePool.front().handle);
-   gTexturePoolBytes-=gTexturePool.front().bytes;
-   gTexturePool.erase(gTexturePool.begin());
+  TexturePoolTier &pool=gTexturePoolTiers[tier];
+  while(!pool.entries.empty() && (pool.bytes+bytes>capBytes || pool.entries.size()>=capCount)) {
+   evicted.push_back(pool.entries.front().handle);
+   pool.bytes-=pool.entries.front().bytes;
+   pool.entries.erase(pool.entries.begin());
   }
-  gTexturePool.push_back({handle,req,bytes});
-  gTexturePoolBytes+=bytes;
+  pool.entries.push_back({handle,req,bytes});
+  pool.bytes+=bytes;
  }
- for(NmbTexture *old:evicted)nmb_texture_release(old);
+ if(!evicted.empty()) {
+  gTexturePoolEvictions.fetch_add((uint64_t)evicted.size(),std::memory_order_relaxed);
+  if(evicted.size()==1u) {
+   NmbTexture *old=evicted[0];
+   dispatch_async(texturePoolReleaseQueue(),^{nmb_texture_release(old);});
+  } else {
+   auto *batch=new std::vector<NmbTexture *>(std::move(evicted));
+   dispatch_async(texturePoolReleaseQueue(),^{
+    for(NmbTexture *old:*batch)nmb_texture_release(old);
+    delete batch;
+   });
+  }
+ }
 }
 @implementation NBTexture
 - (void)dealloc {
@@ -375,16 +442,12 @@ static void recycleStandaloneTexture(NmbTexture *handle,const NmbTextureDescript
 - (NSUInteger)allocatedSize {
  if(_surface)return IOSurfaceGetAllocSize(_surface);
  if(_buffer && !_rowBytes)return [_buffer allocatedSize];
- const uint64_t w=MAX((uint64_t)1,_descriptor.width),h=MAX((uint64_t)1,_descriptor.height),
-                d=MAX((uint64_t)1,_descriptor.depth),a=MAX((uint64_t)1,_descriptor.array_length),
-                s=MAX((uint64_t)1,_descriptor.samples);
- if(_rowBytes)return (NSUInteger)(_rowBytes*h*d*a);
- uint32_t bw=0,bh=0,bb=0;
- const uint64_t base=sweetBlock((MTLPixelFormat)_descriptor.format,&bw,&bh,&bb)
-     ? ((w+bw-1)/bw)*((h+bh-1)/bh)*bb
-     : w*h*sweetTexelBytes((MTLPixelFormat)_descriptor.format);
- const uint64_t page=(uint64_t)getpagesize();
- return (NSUInteger)((base*d*a*s+page-1)&~(page-1));
+ if(_rowBytes) {
+  const uint64_t h=MAX((uint64_t)1,_descriptor.height),
+                 d=MAX((uint64_t)1,_descriptor.depth),a=MAX((uint64_t)1,_descriptor.array_length);
+  return (NSUInteger)(_rowBytes*h*d*a);
+ }
+ return (NSUInteger)textureDescriptorBytes(_descriptor);
 }
 - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state {
  if(state==MTLPurgeableStateEmpty)_noRecycle=YES;
@@ -2763,9 +2826,13 @@ extern "C" size_t native_bridge_metal_telemetry(char *out,size_t size) {
   (unsigned long long)gTimeSurfaceFlush.total.load(),(unsigned long long)gTimeSurfaceFlush.slowest.load());
  {
   uint64_t pbytes=0;size_t pcnt=0;
-  {std::lock_guard<std::mutex> lock(gTexturePoolLock);pbytes=gTexturePoolBytes;pcnt=gTexturePool.size();}
-  row("J texpool hit=%llu miss=%llu live=%zu/%lluMB",(unsigned long long)gTexturePoolHits.load(),
-   (unsigned long long)gTexturePoolMisses.load(),pcnt,(unsigned long long)(pbytes>>20));
+  {
+   std::lock_guard<std::mutex> lock(gTexturePoolLock);
+   for(const TexturePoolTier &pool:gTexturePoolTiers){pbytes+=pool.bytes;pcnt+=pool.entries.size();}
+  }
+  row("J texpool hit=%llu miss=%llu ev=%llu live=%zu/%lluMB",(unsigned long long)gTexturePoolHits.load(),
+   (unsigned long long)gTexturePoolMisses.load(),(unsigned long long)gTexturePoolEvictions.load(),
+   pcnt,(unsigned long long)(pbytes>>20));
  }
  // The runtime's VkPipeline makings (the creation log, METAL2VULKAN_LOG_PIPELINES; they happen at draws, not at the state's creation) and
  // its shader cache: where the driver's compile time goes.
