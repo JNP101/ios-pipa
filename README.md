@@ -14,9 +14,9 @@ Apple's open-source XNU kernel (`xnu-8796`, macOS 13.5 / iOS 16 era) running on 
 | Component | Hardware on Xiaomi Pad 6 (`pipa`) | Actual Driver & Implementation |
 | --- | --- | --- |
 | **SoC** | Qualcomm Snapdragon 870 (`SM8250-AC` "kona", 7 nm) | SM8250 platform layer, ARMv8.2-A, XNU `13.5` (`DEVELOPMENT_ARM64_SWEET`) |
-| **CPU** | Kryo 585 (1× A77 3.19 GHz Prime, 3× A77 2.42 GHz Gold, 4× A55 1.80 GHz Silver) | PSCI SMP (`cpumask=0xf1`: 1 Silver + 3 Gold + 1 Prime active), EPSS cpufreq governor + 75 °C cap, GICv3 (PPI 27 timer) |
-| **GPU** | Qualcomm Adreno 650 (`670 MHz` SM8250-AC level 7 kept) | `SweetGPU` + `SweetAccelerator` (`IOAcceleratorES`, `sweetmtl=2`) → `SweetMetal2.bundle` (`metal2vulkan` + Mesa Turnip Vulkan) + in-kernel Adreno 650 2D hardware bilinear blitter (`CP_BLIT` / `RM6_BLIT2DSCALE`) |
-| **Display** | 11.0" Tianma IPS LCD, `1800×2880` portrait scanout, 120 Hz dual-DSI (`VIG0`+`VIG1` on `CTL0`, `INTF1`+`INTF2`) | `AppleCLCD` / `IOMobileFramebuffer`: `1540×2464 @2x` Air canvas scaled 90/77 directly by the Adreno 650 2D blitter (`1.39 ms` median, `0%` CPU, automatic CPU fallback) into 64-byte-aligned `7232`-stride triple-buffered dual-pipe `VIG0`+`VIG1` hardware page flips (`0x9c000000`, `0xd0000000`, `0xd1500000`) |
+| **CPU** | Kryo 585 (1× A77 3.19 GHz Prime, 3× A77 2.42 GHz Gold, 4× A55 1.80 GHz Silver) | PSCI SMP (`cpumask=0xf1`: 1 Silver + 3 Gold + 1 Prime active), scheduler Prime/Gold big-core preference (`0186`), EPSS cpufreq governor + 75 °C cap, GICv3 (PPI 27 timer) |
+| **GPU** | Qualcomm Adreno 650 (`670 MHz` SM8250-AC level 7 kept) | `SweetGPU` + `SweetAccelerator` (`IOAcceleratorES`, `sweetmtl=2`) → `SweetMetal2.bundle` (`metal2vulkan` + Mesa Turnip Vulkan: seed-cached surface flush, 512/320 MiB `backboardd` texture pool, 40 MiB Vulkan memory blocks, `TU_FETCH_GMEM_MIN_DRAWS=8`) + in-kernel Adreno 650 2D hardware bilinear blitter (`CP_BLIT` / `RM6_BLIT2DSCALE`) |
+| **Display** | 11.0" Tianma IPS LCD, `1800×2880` portrait scanout, 120 Hz dual-DSI (`VIG0`+`VIG1` on `CTL0`, `INTF1`+`INTF2`) | `AppleCLCD` / `IOMobileFramebuffer`: `1540×2464 @2x` Air canvas scaled 90/77 directly by the Adreno 650 2D blitter (`1.39–1.41 ms` median, `0%` CPU, automatic CPU fallback) into 64-byte-aligned `7232`-stride triple-buffered dual-pipe `VIG0`+`VIG1` hardware page flips (`0x9c000000`, `0xd0000000`, `0xd1500000`) with full-Air buffer-exhaustion guard & arrival/request pacing telemetry (`0187`) |
 | **Touchscreen** | Novatek NT36532 (Tianma cascade dual-chip) on `qupv3_se4_spi`, TLMM South (`0x0f500000`), RST GPIO 33, IRQ GPIO 39 | Kernel `bsd/dev/sweet_touch.c` cascade FW loader (`novatek_nt36532_m82_fw_tm.bin`), event buffer `0x125800`, 16-bit super-res → `SweetHID` (`air_edge=30` panel px) |
 | **Wi-Fi** | Qualcomm QCA6390 over PCIe (`1c00000.qcom,pcie`) | FreeBSD 15.1 LinuxKPI + unmodified Linux 7.0.14 `ath11k` (`en0`, `sweetwifi=12`) |
 | **Bluetooth** | Qualcomm QCA6390 over GENI UART (`qupv3_se6_4uart`, 115200 baud) | Kernel `bsd/dev/sweet_bt.c` H4 control socket (`com.sweet.bluetooth`, `sweetbt=6`) + `libsweet-bt.dylib` injected into `bluetoothd`/`BlueTool` |
@@ -30,14 +30,14 @@ Apple's open-source XNU kernel (`xnu-8796`, macOS 13.5 / iOS 16 era) running on 
 
 ## Verified Hardware Status
 
-Measured on `pipa-air-11` builds (latest tested: commit `8f7706f`, XNU CI `52165125384`, patches `0184`+`0185`, profile `air-flip` — iPadOS 16.7.16 `20H392`).
+Measured on `pipa-air-11` builds (latest device-tested: patches `0184`–`0187`, XNU CI `52281126555`, `SweetMetal2` CI `52249381982` from `e176e3c`, profile `air-flip` — iPadOS 16.7.16 `20H392`).
 
 | Subsystem | Status | Verified Details & Known Limits |
 | --- | --- | --- |
 | **Boot Chain** | ✅ Working | Zero-flash `fastboot boot` via `shim/` (header v1); boots straight to iPadOS without modifying Android `boot` |
 | **iPadOS SpringBoard** | ✅ Working | `iPad6,7` (`J98aAP`) tablet UI, Dock, multitasking, sharp `1540×2464 @2x` Air canvas, zero `backboardd`/`SpringBoard` crashes |
-| **GPU (`SweetMetal2` + 2D Blit)** | ✅ Working | Adreno 650 at **670 MHz** (SM8250-AC OPP level 7, `vlvl 320`, `45–56 °C`) + Turnip Vulkan via `SweetAccelerator` (`sweetmtl=2`, O(1) FIFO BO handle quarantine + stall recovery); in-kernel 2D hardware bilinear blitter (`CP_BLIT`) passes boot-time self-test (`tl=0xffff0000 tr=0xff00ff00 bl=0xff0000ff br=0xffffffff`, exact 75%/25% bilinear seams) with **`0` `DeviceLost`**, **`0` SMMU faults**, **`0` recoveries**, **`0` CPU fallbacks** across `10,435` flips |
-| **Display Pipeline** | ✅ Working (Tear-Free, GPU-Scaled) | Triple-buffered dual-pipe `VIG0`+`VIG1` hardware page flips on `CTL0` (`flush mask 0x3`, 64-byte-aligned `7232`-byte stride) + immediate `swap()` wakeup + smart animation-only CPU boost (`>= 22 FPS` boosts Gold `2.41 GHz`/Prime `3.19 GHz`; idle/10 Hz cursor stays at `493/744/860 MHz`, `44.8 °C`). Verified **`10,433/10,435` (`99.98%`) GPU 2D-scaled flips**, **`10,437/10,480` (`99.59%`) panel delivery**, **`0` races**, **`1.39 ms` median 2D blit** (`1.06 ms` min, `sweet fb` CPU `< 1%`, down from `108–168%`), **`46–50.1 FPS`** under heavy app switching (`Preferences`/`Photos`/`Files`/`SpringBoard`) with zero tearing (remaining ~7 ms GPU + ~50–65% single-thread CPU is inside userland `SweetMetal2` compositing) |
+| **GPU (`SweetMetal2` + 2D Blit)** | ✅ Working | Adreno 650 at **670 MHz** (SM8250-AC OPP level 7, `vlvl 320`) + Turnip Vulkan via `SweetAccelerator` (`sweetmtl=2`, O(1) FIFO BO handle quarantine + stall recovery, seed-cached IOSurface flush skipping `99.1–99.7%` of flushes, 512/320 MiB `backboardd` texture pool, 40 MiB Vulkan memory blocks, default `TU_FETCH_GMEM_MIN_DRAWS=8`); in-kernel 2D hardware bilinear blitter (`CP_BLIT`) passes boot-time self-test with **`0` `DeviceLost`**, **`0` failed commits** (verified up to `7,980/7,980` commits), **`0` SMMU faults**, **`0` recoveries**, **`0` CPU fallbacks** |
+| **Display Pipeline** | ✅ Working (Tear-Free, GPU-Scaled) | Triple-buffered dual-pipe `VIG0`+`VIG1` hardware page flips on `CTL0` (`7232`-byte 64-byte-aligned stride), immediate `swap()` wakeup, smart animation-only CPU boost (`>= 22 FPS` -> Gold `2.41 GHz`/Prime `3.19 GHz`), Prime/Gold big-core preference (`0186`, dropping Silver median load from ~45% to `1–17%`), and full-Air buffer-exhaustion guard + interval telemetry (`0187`). Verified **`46–52 FPS` sustained motion** (**`58.8 FPS` peak** 10 s window), **`99.3–99.9%` panel acceptance**, **`1.39–1.41 ms` median 2D blit** (`sweet fb` CPU `< 1%`), **`0` tearing**, **`0` races**, **`0` Air retries**. Remaining gap to locked `60.0 FPS` is userland `backboardd` multi-pass GPU latency (`18–19.5 ms` p95 combined), 320 MiB FIFO `texpool` miss churn under varying-size animations, and 75 °C thermal caps |
 | **Touchscreen** | ✅ Working | Novatek NT36532 Tianma cascade FW boots on attempt 1 (`reset state 0xa0`); multi-touch, Home/Dock swipes (`air_edge=30`), flick-down numbers work. Dedicated `123` key switch inconsistent; **stylus/pen not implemented** |
 | **Wi-Fi (`ath11k`)** | ✅ Working | Dual-band scan, WPA2 association, IPv4/default route, DNS, and HTTPS verified (Google loaded in Safari on WPA2 hotspot; `0` link drops across 16 min); YouTube page load failed in Air Phase; WPA3 untested |
 | **Bluetooth** | ✅ Working (A2DP offline) | QCA6390 HCI/LMP `0xb`, H4 connected to `bluetoothd`, Classic + LE pairing, **A2DP stereo audio confirmed audible** in offline WAV test (`btp`); longer app playback & `mediaserverd` aborts still open |
@@ -49,9 +49,9 @@ Measured on `pipa-air-11` builds (latest tested: commit `8f7706f`, XNU CI `52165
 
 ---
 
-## Building & Booting (`pipa-dev.sh`)
+## Building & Booting (`pipa-dev.sh` & `./pipa-build`)
 
-All build, boot, and log capture workflows are driven by `pipa-dev.sh` (set `PIPA_SERIAL`, `PIPA_TABLET`, and `PIPA_WIFI_MAC` in your environment; private firmware blobs, IPSWs, and raw logs stay local and out of git).
+Build, boot, and log capture workflows use `pipa-dev.sh` for manual packaging/booting and `./pipa-build` for unattended GitHub Actions runner retries, Metal-only kernel reuse, and verified local image packaging (set `PIPA_SERIAL`, `PIPA_TABLET`, and `PIPA_WIFI_MAC` in your environment; private firmware blobs, IPSWs, and raw logs stay local and out of git).
 
 ### 1. Prerequisites
 - Unlocked Xiaomi Pad 6 (`pipa`) with `fastboot`, `mkbootimg`, and `python3` on the host.
@@ -118,8 +118,9 @@ Other profiles in `pipa-dev.sh`: `air-quiet` (no persistent log writes), `air-ph
 ## Repository Structure
 
 ```text
-├── .github/workflows/       # GitHub Actions CI (xnu.yml with macos-15 / macos-15-intel, metal2, bt, audio)
+├── .github/workflows/       # GitHub Actions CI (xnu.yml / metal2.yml with macos-15 / macos-15-intel / macos-26, bt, audio)
 ├── NOTES.md                 # Detailed chronological engineering & test logs
+├── pipa-build               # Unattended CI runner-retry watcher, Metal-only kernel reuse & verified local packager
 ├── pipa-dev.sh              # Build, temporary boot, and log-capture script (Air profiles)
 ├── shim/                    # Bare-metal fastboot boot shim (header v1, C + ARM64 asm)
 ├── loader/                  # UEFI loader experiments
@@ -128,20 +129,20 @@ Other profiles in `pipa-dev.sh`: `air-quiet` (no persistent log writes), `air-ph
 │   ├── mkpayload.py         # Packs XNU Mach-O + ADT + boot-args
 │   ├── mkiosroot.sh         # Builds HFS+ root image from IPSW DMGs
 │   ├── pipa-root-tweaks.py  # iPadOS rootfs tweaks for Pad 6
-│   ├── pipa-report.py       # Summarizes SWEETLOG captures (display, flips, GPU, battery, Wi-Fi, BT)
+│   ├── pipa-report.py       # Summarizes SWEETLOG captures (--display, --timing, flips, GPU, battery, Wi-Fi, BT)
 │   ├── pipa-audio-check.sh  # Read-only Linux check of Pad 6 ADSP/TDM/AW88261 wiring
 │   ├── pipa-amp-profiles.py # Read-only parser/validator for Pad 6 AW88261 ACF firmware
 │   ├── pipa-power-check.sh  # Read-only Linux PM8150B / qcom-battery sampler
-│   ├── validate-repo.py     # Verifies all 185 XNU patches, Python tools, and shell scripts
+│   ├── validate-repo.py     # Verifies all 187 XNU patches, Python tools, and shell scripts
 │   └── root-files/          # Rootfs overlay manifests (mgcache-reset, aegir-off, probes)
 ├── userland/                # iOS arm64 userland components & probes
-│   ├── metal2/              # SweetMetal2 (metal2vulkan + Turnip Vulkan) + CA/Metal probes
+│   ├── metal2/              # SweetMetal2 (metal2vulkan + Turnip Vulkan) + CA/Metal timing probes
 │   ├── bt-inject/           # libsweet-bt.dylib for bluetoothd / BlueTool
 │   ├── audio/               # CoreAudio HAL plugin + btp A2DP stereo probe
 │   ├── ca-bridge/           # Legacy OpenGL ES CoreAnimation bridge
 │   └── fix/                 # Runtime overrides (libsweet-fix.dylib)
 ├── wifi/                    # FreeBSD LinuxKPI compatibility layer for ath11k
-└── xnu/patches/             # Contiguous 0001–0185 patch series on Apple open-source XNU
+└── xnu/patches/             # Contiguous 0001–0187 patch series on Apple open-source XNU
 ```
 
 ---

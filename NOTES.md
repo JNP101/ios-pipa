@@ -2,6 +2,21 @@
 
 ## 2026-12-25 — iPadOS 16.7.16 on the Tianma Pad 6
 
+### 2026-12-30 — Air 0187 Deep-Dive (`q09Fof0l`, GMEM=4 vs 8, 60-FPS Bottlenecks & Crashes)
+
+* **`q09Fof0l` capture (2026-12-28 20:51, `0187` + `GMEM=4` + `sweetsample=SpringBoard`, `work-ipsw/boot-log-q09Fof0l/sweetlog.txt`):**
+  `GMEM=4` confirmed (`applied=1 preset=0`, `t=3s`/`55s` `match=1`); `6/6` motion windows covered by Metal probe through `t=300s` (`4043/4043` commits completed, `0` failed, `40591` passes / `14494` large >=2M px, `439.5k` draws). Motion (>=400 swaps/10 s): `45.73 FPS` mean (`49.6` peak, 6 windows), `99.31%` (`2744/2763`) accepted, `0` skipped vsyncs, `0` Air retries, `0` `DeviceLost`, `0` `backboardd`/`SpringBoard` crashes. `Air gpu2d` median render/blit `7.63/1.41 ms`, combined p95 `19.51 ms` (`6/74` >16.67 ms). The `nfS0rlNn` SpringBoard idle spin (82–89% across 66 quiet windows) did **not** reproduce (`0%` leading SpringBoard thread in quiet windows; `t0` parked in `_mach_msg2_trap`/`CFRunLoopRunSpecific`; CPU med S/G/P `1/5/6%`, `3/53` thermal caps).
+* **`GMEM=4` vs `GMEM=8` verdict — keep default `TU_FETCH_GMEM_MIN_DRAWS=8`:**
+  `nfS0rlNn` (`52.40 FPS`, `0/43` >16.67 ms) had `0/3` Metal-covered motion windows (all late after `t=300s`) and is not a controlled comparison. On matched Metal-covered runs, `GMEM=4` (`q09Fof0l`) was flat-to-slightly-worse vs `GMEM=8` (`UoT0O6Hh`: `47.75 FPS`, peak `58.8`, render med `7.24 ms`, combined p95 `18.08 ms`). Active compositor passes average `10–14` draws/pass (above both 4 and 8), so lowering the threshold rarely changes tiling choices.
+* **Top 2 bottlenecks keeping sustained motion at 46–52 FPS (vs 60.0 FPS):**
+  `SWEET FB`/`SWEET FLIP` is not dropping frames (`99.3–99.9%` accepted, `0` skipped vsyncs, `1.4 ms` 2D blit, `in ≈ out` gap bins). `backboardd` itself submits 46–52 FPS due to:
+  1. **`J texpool` 320 MiB FIFO miss cascade & exact-W×H animation churn:** `userland/metal2/metal2/NativeBridgeMetalFrontend.mm` matches `NmbTextureDescriptor` by exact `memcmp` (W×H×format×usage×options) and evicts FIFO at 320 MiB. Large (`4–16 MiB`) transient blur/transition targets evict multiple smaller reusable textures (`q09Fof0l` fell to `77/317 MiB`, `22.3%` hit rate vs `61.6%` in `UoT0O6Hh`); heavy miss windows (`t=190..220s`: `642`/`498` misses -> `avg_callback_ms` `14.04`/`17.34 ms`) contrast with warm windows (`t=230..240s`: `6` misses -> `3.85 ms`).
+  2. **Multi-pass GPU render latency (>16.67 ms) + `backboardd/display.primary` CPU & 75 °C thermal cap:** `backboardd` encodes `8–14` passes (`2.8–4.9` large >=2M px, `~100–160` draws) per commit (`G commit-to-complete` `10.5–10.8 ms` mean, `14.0–17.3 ms` in heavy motion; `Air gpu2d` combined p95 `18.1–19.5 ms`, `8–10%` >16.67 ms -> 33.3 ms gaps), while `display.primary` uses `41–57%` of a big core under thermal throttling (Gold `1.57–2.25 GHz`, Prime `2.17–2.84 GHz` at `70–80 °C`).
+* **Symbolicated non-display crashes (iOS 16.7.16 dyld shared cache):**
+  - `mediaserverd[28]` (`UoT0O6Hh`, SIGABRT `ns 2 code 0x6`): uncaught exception in a `libdispatch` queue block (`libc++abi!__ZSt9terminatev` -> `_abort`) when Safari/`WebKit.GPU` created media surfaces with `VirtualAudio.plugin` disabled / `PCM sink absent`; respawned cleanly, unrelated to Metal2/0187.
+  - `ScreenTimeAgent[111]` (`nfS0rlNn`, SIGABRT `ns 2 code 0x6`): uncaught Obj-C exception rethrown out of `CoreData` (`libobjc.A!_objc_exception_rethrow` -> `_abort`) during boot on unsealed root; respawned cleanly, unrelated to Metal2/0187.
+* **Artifact sync & repo hygiene (`e0b2dcc`):** Synced verified `e176e3c` Metal2 run `52249381982` (`HotMetal2` SHA256 `f72eb224…`) into `work-artifacts/metal2/sweet-metal2` so root `sweet-metal2` symlink matches CI, and committed the sanitized `build.sh` `ca_status` timing fix, `pipa-build`, and `pipa-report.py` updates to `pipa-air-11`.
+
 ### 2026-12-28 — Air 0187 SpringBoard CPU profile
 
 * 20:40:55 Bangkok. Booted `shim/out/pipa-ipad67-air-187-idle.img`
